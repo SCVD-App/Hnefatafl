@@ -5,6 +5,11 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
 <title>Hnefatafl</title>
 <meta name="theme-color" content="#10181c"/>
+<link rel="icon" href="favicon.ico" sizes="any">
+<link rel="icon" href="icon-192.png" type="image/png" sizes="192x192">
+<link rel="icon" href="icon-512.png" type="image/png" sizes="512x512">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="manifest" href="manifest.json">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Runic&display=swap" rel="stylesheet">
@@ -26,20 +31,60 @@ const { useState, useMemo, useCallback, useEffect, useRef } = React;
 // ---------- Theme (same palette as the rest of the series) ----------
 const THEMES = {
   light: {
+    tier: "free",
     name: "Light",
     bg: "#f2ecd9", panel: "#e9e0c8", panelBorder: "#cdbf9c",
     holeEmpty: "#c8b78e", restricted: "#b89f6e",
     pegFrom: "#f4dd96", pegTo: "#8a6d1a",
     accent: "#1f9a78", accentSoft: "#d8ead4",
     text: "#2a2416", muted: "#7a6f57",
+    swatch: "#e9e0c8",
   },
   dark: {
+    tier: "free",
     name: "Dark",
     bg: "#10181c", panel: "#1b262b", panelBorder: "#2c3a40",
     holeEmpty: "#081012", restricted: "#3a2a17",
     pegFrom: "#e8c468", pegTo: "#8a6d1a",
     accent: "#35d0a0", accentSoft: "#123028",
     text: "#ece7da", muted: "#8b9a97",
+    swatch: "#1b262b",
+  },
+  // Pro tones — same names and exact colour values as Jumpin' Pin, for a
+  // consistent feel across the whole Ancient Games series. `restricted`
+  // is the one field with no Jumpin' Pin equivalent (peg solitaire has no
+  // throne/corner squares) — derived per tone using the same relationship
+  // Hnefatafl's own light/dark themes already use (a warm accent colour
+  // distinct from the empty-hole colour, not a copy of another field).
+  sandbar: {
+    tier: "pro",
+    name: "Sandbar Gold",
+    bg: "#241a10", panel: "#3a2a17", panelBorder: "#5c4322",
+    holeEmpty: "#160f08", restricted: "#4a3319",
+    pegFrom: "#ffd98a", pegTo: "#c17a1f",
+    accent: "#ff9d4d", accentSoft: "#4a2f14",
+    text: "#fbe9d0", muted: "#c2a37c",
+    swatch: "linear-gradient(135deg,#ffd98a,#c17a1f)",
+  },
+  channel: {
+    tier: "pro",
+    name: "Deep Channel",
+    bg: "#0a1020", panel: "#131c33", panelBorder: "#243256",
+    holeEmpty: "#05070f", restricted: "#1c2b4a",
+    pegFrom: "#9fd8ff", pegTo: "#2f6fa8",
+    accent: "#5fd0ff", accentSoft: "#122844",
+    text: "#e4edff", muted: "#7f8db3",
+    swatch: "linear-gradient(135deg,#9fd8ff,#2f6fa8)",
+  },
+  curves: {
+    tier: "pro",
+    name: "Chasin' Curves",
+    bg: "#0f1216", panel: "#1a1e24", panelBorder: "#c9a24a55",
+    holeEmpty: "#0a0c0f", restricted: "#3a1414",
+    pegFrom: "#e6cf9a", pegTo: "#8f1d1d",
+    accent: "#c9a24a", accentSoft: "#2a1414",
+    text: "#f2e9d8", muted: "#a89a7c",
+    swatch: "linear-gradient(135deg,#e6cf9a,#8f1d1d)",
   },
 };
 // Defenders/King use the accent teal family (no separate "CPU colour" needed
@@ -526,22 +571,8 @@ function clearSave() {
   try { localStorage.removeItem(SAVE_KEY); } catch (e) { /* ignore */ }
 }
 
-function emptySandboxBoard() {
-  return Array.from({ length: SIZE }, () => Array(SIZE).fill(null));
-}
-const SANDBOX_SAVE_KEY = "hnefatafl_sandbox_v1";
-function loadSandboxSave() {
-  try {
-    const raw = localStorage.getItem(SANDBOX_SAVE_KEY);
-    return raw ? JSON.parse(raw) : null;
-  } catch (e) { return null; }
-}
-function writeSandboxSave(board) {
-  try { localStorage.setItem(SANDBOX_SAVE_KEY, JSON.stringify(board)); } catch (e) { /* ignore */ }
-}
-
-// Challenge mode save — separate slot again, same reasoning as sandbox:
-// switching modes should never disturb a different mode's in-progress game.
+// Challenge mode save — separate slot from Play's: switching modes should
+// never disturb a different mode's in-progress game.
 const CHALLENGE_SAVE_KEY = "hnefatafl_challenge_v1";
 function loadChallengeSave() {
   try {
@@ -593,7 +624,7 @@ function writeFreemiumState(state) {
 // Everything below is dead-simple until that URL is real — every fetch
 // will just fail, which is fine locally but means don't ship this
 // placeholder.
-const WORKER_URL = "https://hnefatafl.YOUR-SUBDOMAIN.workers.dev";
+const WORKER_URL = "https://hnefatafl.emblen-scott.workers.dev";
 const PRO_STORAGE_KEY = "hnefatafl_pro_v1";
 const DEVICE_ID_KEY = "hnefatafl_device_id_v1";
 
@@ -1109,20 +1140,6 @@ function Hnefatafl() {
     setPlayGateActive(false);
     setChallengeGateActive(false);
   }
-  function devToggleProLocal() {
-    // DEV ONLY — flips Pro status locally without touching the Worker,
-    // for testing the gate UI before a real Worker URL exists. Remove
-    // before any public release, same as the quota-reset pill.
-    if (isPro) {
-      try { localStorage.removeItem(PRO_STORAGE_KEY); } catch (e) { /* ignore */ }
-      setIsPro(false);
-    } else {
-      writeProRecord({ token: "dev-simulated", deviceId: "dev-device", confirmedAt: Date.now() });
-      setIsPro(true);
-      setPlayGateActive(false);
-      setChallengeGateActive(false);
-    }
-  }
 
   // ---------- Share / brag card ----------
   const [shareStatus, setShareStatus] = useState("");
@@ -1323,38 +1340,26 @@ function Hnefatafl() {
     setMessage("Muscovites move first — tap a dark piece.");
   }, [isPro, freemium.playCount]);
 
-  // ---------- Sandbox mode ----------
-  // Completely separate state from the real game, so switching modes never
-  // disturbs an in-progress match. No turns, no legality checks, no
-  // capture logic — just free placement for testing structures.
-  const [mode, setMode] = useState("challenge"); // "play" | "sandbox" | "challenge" — Challenge is the default landing mode
-  const [sandboxBoard, setSandboxBoard] = useState(() => loadSandboxSave() || emptySandboxBoard());
-  const [brush, setBrush] = useState("att"); // "att" | "def" | "king" | "erase"
+  const [mode, setMode] = useState("challenge"); // "play" | "challenge" — Challenge is the default landing mode
 
-  useEffect(() => {
-    if (mode === "sandbox") writeSandboxSave(sandboxBoard);
-  }, [sandboxBoard, mode]);
-
-  function sandboxClick(r, c) {
-    setSandboxBoard((prev) => {
-      const next = prev.map((row) => row.slice());
-      next[r][c] = brush === "erase" ? null : brush;
-      return next;
-    });
+  // Pro tone picker — same interaction as Jumpin' Pin: tapping a locked
+  // tone shows a brief upsell toast instead of switching, rather than
+  // just doing nothing (silent failure reads as broken, not locked).
+  const [upsell, setUpsell] = useState(null);
+  function selectTheme(key) {
+    const theme = THEMES[key];
+    if (theme.tier === "pro" && !isPro) {
+      setUpsell(theme.name);
+      setTimeout(() => setUpsell(null), 2200);
+      return;
+    }
+    setThemeKey(key);
   }
-  function sandboxClear() {
-    setSandboxBoard(emptySandboxBoard());
-  }
-  function sandboxLoadStandard() {
-    setSandboxBoard(initialBoard());
-  }
-  const sandboxAtt = useMemo(() => sandboxBoard.flat().filter((p) => p === "att").length, [sandboxBoard]);
-  const sandboxDef = useMemo(() => sandboxBoard.flat().filter((p) => p === "def").length, [sandboxBoard]);
-  const sandboxKing = useMemo(() => sandboxBoard.flat().filter((p) => p === "king").length, [sandboxBoard]);
 
   // ---------- Challenge mode — human vs AI ----------
-  // Separate state again, same reasoning as sandbox: entering Challenge
-  // never disturbs an in-progress hotseat Play game and vice versa.
+  // Separate state again, same reasoning as Play/Challenge always having
+  // kept independent state: entering Challenge never disturbs an
+  // in-progress hotseat Play game and vice versa.
   // humanSide is null until chosen — "let the player choose each game"
   // means every fresh game asks again, rather than defaulting to one side.
   const initialChallengeSave = useMemo(() => loadChallengeSave(), []);
@@ -1568,24 +1573,24 @@ function Hnefatafl() {
 
       <div style={{ textAlign: "center", marginBottom: 12 }}>
         <div style={{ fontSize: 11, letterSpacing: 4, color: t.muted, fontWeight: 700, marginBottom: 4 }}>
-          PROTOTYPE · ANCIENT GAMES 04 · HOTSEAT
+          ANCIENT GAMES · 04
         </div>
         <h1 style={{ fontSize: 25, fontWeight: 800, letterSpacing: 1, margin: 0, textTransform: "uppercase" }}>
           Hnefa<span style={{ color: t.accent }}>tafl</span>
         </h1>
         <div style={{ fontSize: 11, color: t.muted, marginTop: 4, letterSpacing: 0.5 }}>
-          Viking siege game · one board, two players, no AI yet
+          Viking siege game · play AI or challenge a friend
         </div>
       </div>
 
-      <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 16, flexWrap: "wrap", justifyContent: "center" }}>
-        <button onClick={() => setThemeKey(themeKey === "light" ? "dark" : "light")} style={pillStyle(t, true)}>
+      <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 10, flexWrap: "wrap", justifyContent: "center" }}>
+        <button onClick={() => selectTheme(themeKey === "light" ? "dark" : "light")} style={pillStyle(t, themeKey === "light" || themeKey === "dark")}>
           {themeKey === "light" ? "☀️ Light" : "🌙 Dark"}
         </button>
         <span style={{ width: 1, height: 20, background: t.panelBorder }} />
         <button onClick={() => setMode("play")} style={pillStyle(t, mode === "play")}>Play</button>
         <button onClick={() => setMode("challenge")} style={pillStyle(t, mode === "challenge")}>🤖 Challenge</button>
-        <button onClick={() => setMode("sandbox")} style={pillStyle(t, mode === "sandbox")}>🧪 Sandbox</button>
+        {/* Sandbox removed — this slot is reserved for "Challenge a Friend to a Game" once that's built */}
         <span style={{ width: 1, height: 20, background: t.panelBorder }} />
         <button onClick={() => setShowIntro(true)} style={pillStyle(t, false)} title="Watch the intro again">
           🎬
@@ -1593,9 +1598,47 @@ function Hnefatafl() {
         <button onClick={devResetQuota} style={pillStyle(t, false)} title="DEV ONLY — reset today's freemium quota">
           🔧 {freemium.playCount}/{FREE_GAMES_PER_MODE_PER_DAY} · {freemium.challengeCount}/{FREE_GAMES_PER_MODE_PER_DAY}{isPro ? " · PRO" : ""}
         </button>
-        <button onClick={devToggleProLocal} style={pillStyle(t, false)} title="DEV ONLY — flip Pro status locally, no Worker call">
-          🧪 {isPro ? "Un-Pro" : "Simulate Pro"}
-        </button>
+        {isPro ? (
+          <button disabled style={pillStyle(t, true)}>✓ Pro</button>
+        ) : (
+          <button onClick={startCheckout} disabled={checkoutBusy} style={pillStyle(t, false)}>
+            {checkoutBusy ? "Redirecting…" : "💳 Purchase Pro — $2"}
+          </button>
+        )}
+      </div>
+
+      {/* Pro tone picker — same tones, colours, and lock/upsell behaviour
+          as Jumpin' Pin, for a consistent feel across the series. */}
+      <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 16, flexWrap: "wrap", justifyContent: "center" }}>
+        {Object.entries(THEMES)
+          .filter(([, v]) => v.tier === "pro")
+          .map(([key, v]) => (
+            <button
+              key={key}
+              onClick={() => selectTheme(key)}
+              title={v.name}
+              style={{
+                position: "relative", width: 30, height: 30, borderRadius: "50%",
+                border: themeKey === key ? `2px solid ${t.accent}` : `1px solid ${t.panelBorder}`,
+                background: v.swatch, cursor: "pointer", padding: 0,
+              }}
+            >
+              {!isPro && (
+                <span style={{
+                  position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center",
+                  background: "rgba(0,0,0,0.45)", borderRadius: "50%", fontSize: 12,
+                }}>
+                  🔒
+                </span>
+              )}
+            </button>
+          ))}
+        <span style={{ fontSize: 10, color: t.muted, marginLeft: 2 }}>PRO TONES</span>
+        {upsell && (
+          <span style={{ fontSize: 11, color: t.accent, fontWeight: 700, marginLeft: 6 }}>
+            🔒 {upsell} is a Pro tone — unlock unlimited play to use it.
+          </span>
+        )}
       </div>
 
       {mode === "play" && playGateActive && (
@@ -1861,91 +1904,6 @@ function Hnefatafl() {
       </>
       )}
 
-      {mode === "sandbox" && (
-      <>
-      <div style={{ display: "flex", gap: 6, marginBottom: 10, flexWrap: "wrap", justifyContent: "center" }}>
-        <button onClick={() => setBrush("att")} style={pillStyle(t, brush === "att")}>Muscovite</button>
-        <button onClick={() => setBrush("def")} style={pillStyle(t, brush === "def")}>Swede</button>
-        <button onClick={() => setBrush("king")} style={pillStyle(t, brush === "king")}>King</button>
-        <button onClick={() => setBrush("erase")} style={pillStyle(t, brush === "erase")}>Eraser</button>
-      </div>
-
-      <div style={{ display: "flex", gap: 18, marginBottom: 14, fontFamily: "'Courier New', monospace", fontSize: 13, background: t.panel, border: `1px solid ${t.panelBorder}`, borderRadius: 10, padding: "8px 18px" }}>
-        <div>MUS <span style={{ color: t.pegFrom, fontWeight: 700 }}>{sandboxAtt}</span></div>
-        <div>SWE <span style={{ color: DEF_FROM, fontWeight: 700 }}>{sandboxDef}</span></div>
-        <div>KING <span style={{ color: KING_FROM, fontWeight: 700 }}>{sandboxKing}</span></div>
-      </div>
-
-      <div style={{ fontSize: 13, color: t.muted, marginBottom: 14, textAlign: "center", minHeight: 18, fontWeight: 600, maxWidth: 300 }}>
-        No turns, no rules enforced — tap a square to place the selected piece. Test any structure you like.
-      </div>
-
-      {/* Sandbox board — same geometry and visuals as Play, no legality
-          or capture logic attached, every square always clickable. */}
-      <OuterRopeFrame t={t}>
-      <RunicFrame>
-      <BoardFrame t={t}>
-      <div style={{ position: "relative", width: boardSize, height: boardSize, background: t.panel, borderRadius: 10, boxShadow: `inset 0 0 0 1px ${t.panelBorder}` }}>
-        {Array.from({ length: SIZE * SIZE }).map((_, i) => {
-          const r = Math.floor(i / SIZE), c = i % SIZE;
-          const x = PAD + c * CELL, y = PAD + r * CELL;
-          const piece = sandboxBoard[r][c];
-          const size = Math.min(CELL - 6, 30);
-          const restricted = isRestricted(r, c);
-          const pieceIsKing = piece === "king";
-          const pieceSide = piece === "king" ? "def" : piece;
-
-          return (
-            <div key={i} onClick={() => sandboxClick(r, c)} style={{
-              position: "absolute", left: x - CELL / 2 + 1, top: y - CELL / 2 + 1, width: CELL - 2, height: CELL - 2,
-              display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer",
-            }}>
-              <div style={{
-                width: "92%", height: "92%", borderRadius: 4,
-                background: restricted ? t.restricted : "transparent",
-                display: "flex", alignItems: "center", justifyContent: "center", position: "relative",
-              }}>
-                {restricted && !piece && (
-                  <span style={{ fontSize: size * 0.5, opacity: 0.6 }}>{isCorner(r, c) ? "◆" : "♛"}</span>
-                )}
-                {piece && (
-                  <div style={{
-                    width: pieceIsKing ? size * 1.15 : size, height: pieceIsKing ? size * 1.15 : size, borderRadius: "50%",
-                    background: pieceIsKing
-                      ? `radial-gradient(circle at 35% 30%, ${KING_FROM}, ${KING_TO})`
-                      : pieceSide === "att"
-                      ? `radial-gradient(circle at 35% 30%, ${t.pegFrom}, ${t.pegTo})`
-                      : `radial-gradient(circle at 35% 30%, ${DEF_FROM}, ${DEF_TO})`,
-                    boxShadow: pieceIsKing
-                      ? "0 0 0 2px #ffffff, 0 0 10px rgba(255,233,176,0.8), 0 2px 4px rgba(0,0,0,0.5)"
-                      : "0 2px 3px rgba(0,0,0,0.5)",
-                    display: "flex", alignItems: "center", justifyContent: "center",
-                  }}>
-                    {pieceIsKing && (
-                      <span style={{ fontSize: size * 0.62, lineHeight: 1, filter: "drop-shadow(0 1px 1px rgba(0,0,0,0.6))" }}>♛</span>
-                    )}
-                  </div>
-                )}
-              </div>
-            </div>
-          );
-        })}
-      </div>
-      </BoardFrame>
-      </RunicFrame>
-      </OuterRopeFrame>
-
-      <div style={{ display: "flex", gap: 10 }}>
-        <button onClick={sandboxClear} style={btnStyle(t, false)}>🗑️ Clear Board</button>
-        <button onClick={sandboxLoadStandard} style={btnStyle(t, false)}>↺ Standard Setup</button>
-      </div>
-
-      <div style={{ fontSize: 10, color: t.muted, marginTop: 24, textAlign: "center", maxWidth: 340, lineHeight: 1.6 }}>
-        Sandbox is for testing piece structures only — placement here doesn't check the throne/corner king-only rule
-        or anything else. It autosaves separately from your real game, so Play mode is untouched when you switch back.
-      </div>
-      </>
-      )}
     </div>
   );
 }
