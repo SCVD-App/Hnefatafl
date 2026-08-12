@@ -829,17 +829,51 @@ async function generateShareCardBlob({ side, statLine }) {
   return new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
 }
 
+// ---------- Standard "receipts" share message ----------
+// Same shape across every SCVD app (originated in ECEG): hook line, blank,
+// stat + badge lines, blank, CTA + link with the 🎮 emoji. Keep this exact
+// structure when porting to Ur/Nine Men's Morris — build a statLine and
+// badgeLine from whatever that game actually tracks, but don't change the
+// template shape itself.
+function buildShareText({ gameName, statLine, badgeLine, ctaLine, url }) {
+  return [
+    `I just played ${gameName} and I've got receipts.`,
+    "",
+    statLine,
+    badgeLine,
+    "",
+    ctaLine,
+    `🎮 ${url}`,
+  ].join("\n");
+}
+
+function sideTitle(side) {
+  return side === "att" ? "Muscovite Warlord" : "Shield of the North";
+}
+function performanceTitle(moveCount) {
+  if (moveCount == null) return null;
+  if (moveCount <= 14) return "Swift Conqueror";
+  if (moveCount <= 30) return "Patient Strategist";
+  return "Grinding Siege";
+}
+
 // Returns a short status string for the caller to show inline (empty
 // string means the native share sheet handled it, nothing more to say).
-async function shareVictory({ side, statLine }) {
+async function shareVictory({ side, statLine, badgeLine }) {
   const blob = await generateShareCardBlob({ side, statLine });
   const fileName = "hnefatafl-victory.png";
-  const shareText = `I just won Hnefatafl as the ${side === "att" ? "Muscovites" : "Swedes"}! Ancient Viking siege game, free to play:`;
+  const shareText = buildShareText({
+    gameName: "Hnefatafl",
+    statLine,
+    badgeLine,
+    ctaLine: "Wanna give it a try?",
+    url: SHARE_URL_WITH_INVITE,
+  });
 
   try {
     const file = new File([blob], fileName, { type: "image/png" });
     if (navigator.canShare && navigator.canShare({ files: [file] })) {
-      await navigator.share({ files: [file], title: "Hnefatafl — Victory", text: shareText, url: SHARE_URL_WITH_INVITE });
+      await navigator.share({ files: [file], title: "Hnefatafl — Victory", text: shareText });
       return "";
     }
   } catch (e) {
@@ -847,7 +881,7 @@ async function shareVictory({ side, statLine }) {
   }
   try {
     if (navigator.share) {
-      await navigator.share({ title: "Hnefatafl — Victory", text: `${shareText} ${SHARE_URL_WITH_INVITE}` });
+      await navigator.share({ title: "Hnefatafl — Victory", text: shareText });
       return "";
     }
   } catch (e) {
@@ -861,8 +895,8 @@ async function shareVictory({ side, statLine }) {
   document.body.appendChild(a); a.click(); document.body.removeChild(a);
   setTimeout(() => URL.revokeObjectURL(url), 4000);
   try {
-    await navigator.clipboard.writeText(SHARE_URL_WITH_INVITE);
-    return "Image saved + link copied!";
+    await navigator.clipboard.writeText(shareText);
+    return "Image saved + message copied!";
   } catch (e) {
     return "Image saved!";
   }
@@ -1188,10 +1222,10 @@ function Hnefatafl() {
 
   // ---------- Share / brag card ----------
   const [shareStatus, setShareStatus] = useState("");
-  async function handleShareVictory(side, statLine) {
+  async function handleShareVictory(side, statLine, badgeLine) {
     setShareStatus("Preparing card…");
     try {
-      const status = await shareVictory({ side, statLine });
+      const status = await shareVictory({ side, statLine, badgeLine });
       setShareStatus(status);
       if (status) setTimeout(() => setShareStatus(""), 4000);
     } catch (e) {
@@ -1416,12 +1450,13 @@ function Hnefatafl() {
   const [challengeMessage, setChallengeMessage] = useState(() => initialChallengeSave?.message || "");
   const [humanSide, setHumanSide] = useState(() => initialChallengeSave?.humanSide || null);
   const [aiThinking, setAiThinking] = useState(false);
+  const [challengeMoveCount, setChallengeMoveCount] = useState(() => initialChallengeSave?.moveCount || 0);
 
   useEffect(() => {
     if (mode === "challenge") {
-      writeChallengeSave({ board: challengeBoard, turn: challengeTurn, winner: challengeWinner, message: challengeMessage, humanSide, lastMove: challengeLastMove });
+      writeChallengeSave({ board: challengeBoard, turn: challengeTurn, winner: challengeWinner, message: challengeMessage, humanSide, lastMove: challengeLastMove, moveCount: challengeMoveCount });
     }
-  }, [challengeBoard, challengeTurn, challengeWinner, challengeMessage, humanSide, challengeLastMove, mode]);
+  }, [challengeBoard, challengeTurn, challengeWinner, challengeMessage, humanSide, challengeLastMove, challengeMoveCount, mode]);
 
   const challengeLegalDestSet = useMemo(() => {
     if (!challengeSelected) return new Set();
@@ -1435,6 +1470,7 @@ function Hnefatafl() {
     setChallengeBoard(next);
     setChallengeSelected(null);
     setChallengeLastMove({ from, to });
+    setChallengeMoveCount((m) => m + 1);
 
     if (kingEscaped) {
       setChallengeWinner("def");
@@ -1510,6 +1546,7 @@ function Hnefatafl() {
     setChallengeTurn("att");
     setChallengeSelected(null);
     setChallengeLastMove(null);
+    setChallengeMoveCount(0);
     setChallengeWinner(null);
     setChallengeMessage("");
     setHumanSide(null); // back to the side-select screen — "let the player choose each game"
@@ -1525,6 +1562,7 @@ function Hnefatafl() {
     setChallengeTurn("att");
     setChallengeSelected(null);
     setChallengeLastMove(null);
+    setChallengeMoveCount(0);
     setChallengeWinner(null);
     setChallengeMessage(side === "att" ? "Your move." : "The AI is thinking...");
   }
@@ -1802,7 +1840,11 @@ function Hnefatafl() {
           </div>
           <div style={{ display: "flex", gap: 8, justifyContent: "center", marginTop: 8, flexWrap: "wrap" }}>
             <button onClick={reset} style={btnStyle(t, false, true)}>Play Again</button>
-            <button onClick={() => handleShareVictory(winner, `${moveCount} moves`)} style={btnStyle(t, false)}>📤 Share</button>
+            <button onClick={() => handleShareVictory(
+              winner,
+              `${winner === "att" ? "Muscovites" : "Swedes"} victory → king ${winner === "def" ? "escaped" : "captured"} in ${moveCount} moves`,
+              `${sideTitle(winner)} · ${performanceTitle(moveCount)}`
+            )} style={btnStyle(t, false)}>📤 Share</button>
           </div>
           {shareStatus && <div style={{ fontSize: 12, color: t.muted, marginTop: 8 }}>{shareStatus}</div>}
         </div>
@@ -1941,7 +1983,11 @@ function Hnefatafl() {
           <div style={{ display: "flex", gap: 8, justifyContent: "center", marginTop: 8, flexWrap: "wrap" }}>
             <button onClick={challengeReset} style={btnStyle(t, false, true)}>Play Again</button>
             {challengeWinner === humanSide && (
-              <button onClick={() => handleShareVictory(challengeWinner, "AI defeated")} style={btnStyle(t, false)}>📤 Share</button>
+              <button onClick={() => handleShareVictory(
+                challengeWinner,
+                `AI defeated → ${challengeMoveCount} moves as the ${challengeWinner === "att" ? "Muscovites" : "Swedes"}`,
+                `${sideTitle(challengeWinner)} · AI Slayer`
+              )} style={btnStyle(t, false)}>📤 Share</button>
             )}
           </div>
           {shareStatus && <div style={{ fontSize: 12, color: t.muted, marginTop: 8 }}>{shareStatus}</div>}
