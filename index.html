@@ -587,9 +587,41 @@ function writeFreemiumState(state) {
   try { localStorage.setItem(FREEMIUM_KEY, JSON.stringify(state)); } catch (e) { /* ignore */ }
 }
 
+// ---------- Stripe / Worker integration ----------
+// TODO: replace with the real deployed Worker URL once it exists
+// (wrangler deploy, then paste the workers.dev or custom route here).
+// Everything below is dead-simple until that URL is real — every fetch
+// will just fail, which is fine locally but means don't ship this
+// placeholder.
+const WORKER_URL = "https://hnefatafl.YOUR-SUBDOMAIN.workers.dev";
+const PRO_STORAGE_KEY = "hnefatafl_pro_v1";
+const DEVICE_ID_KEY = "hnefatafl_device_id_v1";
+
+function getOrCreateDeviceId() {
+  try {
+    let id = localStorage.getItem(DEVICE_ID_KEY);
+    if (!id) {
+      id = crypto.randomUUID();
+      localStorage.setItem(DEVICE_ID_KEY, id);
+    }
+    return id;
+  } catch (e) {
+    return "unknown-device";
+  }
+}
+function loadProRecord() {
+  try {
+    const raw = localStorage.getItem(PRO_STORAGE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch (e) { return null; }
+}
+function writeProRecord(record) {
+  try { localStorage.setItem(PRO_STORAGE_KEY, JSON.stringify(record)); } catch (e) { /* ignore */ }
+}
+
 // Shared paywall card — same copy shape for both modes, just swap which
 // counter it's reporting on.
-function FreemiumGate({ t, modeLabel, onUnlock }) {
+function FreemiumGate({ t, modeLabel, onUnlock, unlocking, restoreEmail, setRestoreEmail, restoreStatus, onSubmitRestore, showRestoreForm, setShowRestoreForm }) {
   return (
     <div style={{ textAlign: "center", maxWidth: 340, padding: "10px 10px 30px" }}>
       <div style={{ fontSize: 12, letterSpacing: 2, color: t.muted, fontWeight: 700, marginBottom: 10 }}>
@@ -600,19 +632,195 @@ function FreemiumGate({ t, modeLabel, onUnlock }) {
         {" "}{FREE_GAMES_PER_MODE_PER_DAY} more — or unlock unlimited play for a one-time <strong>$2</strong>.
         No subscription, no auto-renewal.
       </div>
-      <button onClick={onUnlock} style={{ ...btnStyle(t, false, true), padding: "12px 26px", fontSize: 15 }}>
-        🔓 Unlock Unlimited — $2
+      <button onClick={onUnlock} disabled={unlocking} style={{ ...btnStyle(t, unlocking, true), padding: "12px 26px", fontSize: 15 }}>
+        {unlocking ? "Redirecting to checkout…" : "🔓 Unlock Unlimited — $2"}
       </button>
-      <div style={{ fontSize: 10, color: t.muted, marginTop: 16 }}>
-        (Dev build — this button simulates the purchase. Real Stripe checkout is a later session.)
+
+      <div style={{ marginTop: 18 }}>
+        <button onClick={() => setShowRestoreForm(!showRestoreForm)} style={{ background: "none", border: "none", color: t.muted, fontSize: 12, textDecoration: "underline", cursor: "pointer" }}>
+          Already purchased on another device? Restore
+        </button>
       </div>
+
+      {showRestoreForm && (
+        <div style={{ marginTop: 12, display: "flex", flexDirection: "column", gap: 8, alignItems: "center" }}>
+          <input
+            type="email"
+            value={restoreEmail}
+            onChange={(e) => setRestoreEmail(e.target.value)}
+            placeholder="Email used at purchase"
+            style={{ width: 220, padding: "8px 12px", borderRadius: 8, border: `1px solid ${t.panelBorder}`, background: t.panel, color: t.text, fontSize: 13 }}
+          />
+          <button onClick={onSubmitRestore} style={{ ...btnStyle(t, false), fontSize: 13 }}>Send my code</button>
+          {restoreStatus && <div style={{ fontSize: 12, color: t.muted, maxWidth: 260 }}>{restoreStatus}</div>}
+        </div>
+      )}
     </div>
   );
 }
 
 // ══════════════════════════════════════════════════════════
-// INTRO CRAWL — portable across the whole Ancient Games series.
-// To reuse in Ur / Nine Men's Morris / Senet: copy this whole block
+// SHARE / BRAG CARD — self-propagation feature, the substitute for app
+// store discoverability. Generates a shareable PNG (canvas, no image
+// asset dependency) styled to match the board's own visual language —
+// double rope border, gold Georgia type, the runic brand mark — then
+// hands it to the Web Share API with graceful fallbacks:
+//   1. navigator.share with a file attached (most mobile browsers) — the
+//      actual image goes straight into whatever app the person picks.
+//   2. navigator.share text+link only (older mobile browsers).
+//   3. Download the image + copy the link (desktop / no Web Share API).
+// Update SHARE_URL if this moves off GitHub Pages to a custom domain.
+// ══════════════════════════════════════════════════════════
+const SHARE_URL = "https://scvd-app.github.io/Hnefatafl/";
+// Appended to shared links so a recipient lands on the invite screen
+// instead of straight into the game — see InviteLanding below.
+const SHARE_URL_WITH_INVITE = `${SHARE_URL}?invite=1`;
+
+async function generateShareCardBlob({ side, statLine }) {
+  const W = 1080, H = 1350;
+  const canvas = document.createElement("canvas");
+  canvas.width = W; canvas.height = H;
+  const ctx = canvas.getContext("2d");
+
+  const bg = ctx.createRadialGradient(W / 2, H * 0.32, 100, W / 2, H * 0.32, H * 0.95);
+  bg.addColorStop(0, "#0d1a1a");
+  bg.addColorStop(0.55, "#060b0d");
+  bg.addColorStop(1, "#030405");
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, W, H);
+
+  function auroraBlob(cx, cy, rx, ry, color) {
+    const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, Math.max(rx, ry));
+    g.addColorStop(0, color);
+    g.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 0.35;
+  auroraBlob(W * 0.2, H * 0.08, W * 0.4, H * 0.15, "rgba(53,208,160,0.35)");
+  auroraBlob(W * 0.8, H * 0.05, W * 0.35, H * 0.12, "rgba(201,150,47,0.3)");
+  ctx.globalAlpha = 1;
+
+  // Double rope-echo border (flat gold, not the diagonal stripe texture —
+  // that's a CSS trick, not worth reproducing pixel-by-pixel on canvas)
+  const margin = 36;
+  ctx.strokeStyle = "#8a6d1a";
+  ctx.lineWidth = 14;
+  ctx.strokeRect(margin, margin, W - margin * 2, H - margin * 2);
+  ctx.strokeStyle = "#e8c468";
+  ctx.lineWidth = 3;
+  ctx.strokeRect(margin + 18, margin + 18, W - (margin + 18) * 2, H - (margin + 18) * 2);
+
+  ctx.fillStyle = "#e8c468";
+  ctx.font = "40px Georgia";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  const cp = 62;
+  ctx.fillText("❖", cp, cp);
+  ctx.fillText("❖", W - cp, cp);
+  ctx.fillText("❖", cp, H - cp);
+  ctx.fillText("❖", W - cp, H - cp);
+
+  ctx.fillStyle = "#8b9a97";
+  ctx.font = "700 26px Georgia";
+  ctx.fillText("A N C I E N T   G A M E S   ·   0 4", W / 2, 190);
+
+  ctx.fillStyle = "#e8c468";
+  ctx.font = "900 88px Georgia";
+  ctx.shadowColor = "rgba(232,196,104,0.6)";
+  ctx.shadowBlur = 28;
+  ctx.fillText("HNEFATAFL", W / 2, 290);
+  ctx.shadowBlur = 0;
+
+  ctx.font = "900 128px Georgia";
+  ctx.shadowColor = "rgba(232,196,104,0.7)";
+  ctx.shadowBlur = 38;
+  ctx.fillText("VICTORY", W / 2, 520);
+  ctx.shadowBlur = 0;
+
+  const sideLabel = side === "att" ? "MUSCOVITES" : "SWEDES";
+  const icon = side === "att" ? "⚔️" : "🛡️";
+  ctx.font = "60px Arial";
+  ctx.fillText(icon, W / 2 - 170, 655);
+  ctx.fillStyle = "#f5f3ee";
+  ctx.font = "700 56px Georgia";
+  ctx.fillText(sideLabel, W / 2 + 60, 655);
+
+  if (statLine) {
+    ctx.fillStyle = "#8b9a97";
+    ctx.font = "700 32px 'Courier New', monospace";
+    ctx.fillText(statLine.toUpperCase(), W / 2, 730);
+  }
+
+  try { await document.fonts.load('700 60px "Noto Sans Runic"'); } catch (e) { /* font API not supported — draw with fallback */ }
+  ctx.fillStyle = "#e8c468";
+  ctx.font = "60px 'Noto Sans Runic', serif";
+  ctx.shadowColor = "rgba(232,196,104,0.5)";
+  ctx.shadowBlur = 18;
+  ctx.fillText("ᛋᚴᚢᛏ ᛫ ᚬᛒᛒ", W / 2, 1140);
+  ctx.shadowBlur = 0;
+
+  ctx.fillStyle = "#8b9a97";
+  ctx.font = "italic 32px Georgia";
+  ctx.fillText("(scvd.app)", W / 2, 1195);
+
+  // The literal clickable URL — printed directly on the image because
+  // several chat apps (Messenger among them) drop share caption text
+  // entirely once a file is attached, no matter what's passed to
+  // navigator.share. A caption that might vanish isn't a link; text
+  // baked into the picture always survives.
+  ctx.fillStyle = "#e8c468";
+  ctx.font = "700 30px 'Courier New', monospace";
+  ctx.fillText("scvd-app.github.io/Hnefatafl", W / 2, 1240);
+
+  ctx.fillStyle = "#8b9a97";
+  ctx.font = "24px Georgia";
+  ctx.fillText("Free to play · No ads · No subscriptions", W / 2, 1275);
+
+  return new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+}
+
+// Returns a short status string for the caller to show inline (empty
+// string means the native share sheet handled it, nothing more to say).
+async function shareVictory({ side, statLine }) {
+  const blob = await generateShareCardBlob({ side, statLine });
+  const fileName = "hnefatafl-victory.png";
+  const shareText = `I just won Hnefatafl as the ${side === "att" ? "Muscovites" : "Swedes"}! Ancient Viking siege game, free to play:`;
+
+  try {
+    const file = new File([blob], fileName, { type: "image/png" });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      await navigator.share({ files: [file], title: "Hnefatafl — Victory", text: shareText, url: SHARE_URL_WITH_INVITE });
+      return "";
+    }
+  } catch (e) {
+    if (e && e.name === "AbortError") return ""; // user closed the share sheet — not an error
+  }
+  try {
+    if (navigator.share) {
+      await navigator.share({ title: "Hnefatafl — Victory", text: `${shareText} ${SHARE_URL_WITH_INVITE}` });
+      return "";
+    }
+  } catch (e) {
+    if (e && e.name === "AbortError") return "";
+  }
+
+  // Fallback for browsers with no Web Share API at all (mainly desktop)
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = fileName;
+  document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+  try {
+    await navigator.clipboard.writeText(SHARE_URL_WITH_INVITE);
+    return "Image saved + link copied!";
+  } catch (e) {
+    return "Image saved!";
+  }
+}
+
 // (down through the end of the IntroCrawl function) into the new file
 // unchanged, then just call it with that game's own SERIES_LABEL/GAME_TITLE/
 // GAME_TAGLINE/CRAWL_TEXT — nothing else here is Hnefatafl-specific.
@@ -813,23 +1021,121 @@ function Hnefatafl() {
     setShowIntro(false);
   }
 
-  // ---------- Freemium quota ----------
-  const [isPro, setIsPro] = useState(false); // DEV-ONLY bypass — see note above FreemiumGate
+  // ---------- Freemium quota + real purchase flow ----------
+  const [isPro, setIsPro] = useState(() => !!loadProRecord());
   const [freemium, setFreemium] = useState(() => loadFreemiumState());
   const [playGateActive, setPlayGateActive] = useState(false);
   const [challengeGateActive, setChallengeGateActive] = useState(false);
-  function unlockPro() {
-    setIsPro(true);
-    setPlayGateActive(false);
-    setChallengeGateActive(false);
+  const [checkoutBusy, setCheckoutBusy] = useState(false);
+  const [restoreEmail, setRestoreEmail] = useState("");
+  const [restoreStatus, setRestoreStatus] = useState("");
+  const [showRestoreForm, setShowRestoreForm] = useState(false);
+
+  async function startCheckout() {
+    setCheckoutBusy(true);
+    try {
+      const res = await fetch(`${WORKER_URL}/create-checkout`, { method: "POST" });
+      const data = await res.json();
+      if (data.checkoutUrl) {
+        window.location.href = data.checkoutUrl;
+      } else {
+        setCheckoutBusy(false);
+      }
+    } catch (e) {
+      setCheckoutBusy(false);
+    }
   }
+
+  async function submitRestoreEmail() {
+    if (!restoreEmail.includes("@")) { setRestoreStatus("Enter a valid email."); return; }
+    setRestoreStatus("Sending…");
+    try {
+      await fetch(`${WORKER_URL}/resend-token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: restoreEmail }),
+      });
+      setRestoreStatus("If that email has a purchase on file, a code is on its way.");
+    } catch (e) {
+      setRestoreStatus("Something went wrong — try again.");
+    }
+  }
+
+  // Handles the return trip from Stripe Checkout. success_url includes
+  // ?token=...&paid=1 — poll /check-status a few times since the webhook
+  // that actually flips the token to "paid" can lag a couple of seconds
+  // behind the redirect (same webhook-lag pattern as Jumpin' Pin).
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const token = params.get("token");
+    const paid = params.get("paid");
+    if (!token || paid !== "1") return;
+
+    let cancelled = false;
+    async function pollAndActivate() {
+      const deviceId = getOrCreateDeviceId();
+      for (let attempt = 0; attempt < 8 && !cancelled; attempt++) {
+        try {
+          const statusRes = await fetch(`${WORKER_URL}/check-status?token=${token}`);
+          const statusData = await statusRes.json();
+          if (statusData.status === "paid") {
+            const activateRes = await fetch(`${WORKER_URL}/activate`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ token, deviceId }),
+            });
+            if (activateRes.ok) {
+              writeProRecord({ token, deviceId, confirmedAt: Date.now() });
+              setIsPro(true);
+              setPlayGateActive(false);
+              setChallengeGateActive(false);
+            }
+            break;
+          }
+        } catch (e) { /* keep retrying, transient network hiccups are expected */ }
+        if (!cancelled) await new Promise((r) => setTimeout(r, 1500));
+      }
+      window.history.replaceState({}, "", window.location.pathname); // drop the query params so a refresh doesn't re-poll
+    }
+    pollAndActivate();
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   function devResetQuota() {
     const fresh = { date: todayLocalKey(), playCount: 0, challengeCount: 0 };
     writeFreemiumState(fresh);
     setFreemium(fresh);
-    setIsPro(false);
     setPlayGateActive(false);
     setChallengeGateActive(false);
+  }
+  function devToggleProLocal() {
+    // DEV ONLY — flips Pro status locally without touching the Worker,
+    // for testing the gate UI before a real Worker URL exists. Remove
+    // before any public release, same as the quota-reset pill.
+    if (isPro) {
+      try { localStorage.removeItem(PRO_STORAGE_KEY); } catch (e) { /* ignore */ }
+      setIsPro(false);
+    } else {
+      writeProRecord({ token: "dev-simulated", deviceId: "dev-device", confirmedAt: Date.now() });
+      setIsPro(true);
+      setPlayGateActive(false);
+      setChallengeGateActive(false);
+    }
+  }
+
+  // ---------- Share / brag card ----------
+  const [shareStatus, setShareStatus] = useState("");
+  async function handleShareVictory(side, statLine) {
+    setShareStatus("Preparing card…");
+    try {
+      const status = await shareVictory({ side, statLine });
+      setShareStatus(status);
+      if (status) setTimeout(() => setShareStatus(""), 4000);
+    } catch (e) {
+      setShareStatus("Couldn't share — try again.");
+      setTimeout(() => setShareStatus(""), 4000);
+    }
   }
 
   const PAD = 22, MIN_CELL = 22, MAX_CELL = 42, MAX_BOARD_WIDTH = 500;
@@ -858,6 +1164,7 @@ function Hnefatafl() {
   const [board, setBoard] = useState(() => initialSave?.board || initialBoard());
   const [turn, setTurn] = useState(() => initialSave?.turn || "att");
   const [selected, setSelected] = useState(null); // never persisted — just a UI focus, not real progress
+  const [lastMove, setLastMove] = useState(() => initialSave?.lastMove || null);
   const [winner, setWinner] = useState(() => initialSave?.winner || null);
   const [message, setMessage] = useState(() => initialSave?.message || "Muscovites move first — tap a dark piece.");
   const [capturePopKey, setCapturePopKey] = useState(0);
@@ -868,8 +1175,8 @@ function Hnefatafl() {
   // Autosave on every real state change — deliberately excludes transient
   // UI state like `selected` and the capture/glow pop timers.
   useEffect(() => {
-    writeSave({ board, turn, winner, message, moveCount });
-  }, [board, turn, winner, message, moveCount]);
+    writeSave({ board, turn, winner, message, moveCount, lastMove });
+  }, [board, turn, winner, message, moveCount, lastMove]);
 
   const kingPos = useMemo(() => {
     for (let r = 0; r < SIZE; r++) for (let c = 0; c < SIZE; c++) if (board[r][c] === "king") return { r, c };
@@ -948,6 +1255,7 @@ function Hnefatafl() {
 
     setBoard(next);
     setSelected(null);
+    setLastMove({ from: { r: fr, c: fc }, to: { r: tr, c: tc } });
     setMoveCount((m) => m + 1);
 
     if (piece === "king" && isCorner(tr, tc)) {
@@ -1009,6 +1317,7 @@ function Hnefatafl() {
     setBoard(initialBoard());
     setTurn("att");
     setSelected(null);
+    setLastMove(null);
     setWinner(null);
     setMoveCount(0);
     setMessage("Muscovites move first — tap a dark piece.");
@@ -1052,6 +1361,7 @@ function Hnefatafl() {
   const [challengeBoard, setChallengeBoard] = useState(() => initialChallengeSave?.board || initialBoard());
   const [challengeTurn, setChallengeTurn] = useState(() => initialChallengeSave?.turn || "att");
   const [challengeSelected, setChallengeSelected] = useState(null);
+  const [challengeLastMove, setChallengeLastMove] = useState(() => initialChallengeSave?.lastMove || null);
   const [challengeWinner, setChallengeWinner] = useState(() => initialChallengeSave?.winner || null);
   const [challengeMessage, setChallengeMessage] = useState(() => initialChallengeSave?.message || "");
   const [humanSide, setHumanSide] = useState(() => initialChallengeSave?.humanSide || null);
@@ -1059,9 +1369,9 @@ function Hnefatafl() {
 
   useEffect(() => {
     if (mode === "challenge") {
-      writeChallengeSave({ board: challengeBoard, turn: challengeTurn, winner: challengeWinner, message: challengeMessage, humanSide });
+      writeChallengeSave({ board: challengeBoard, turn: challengeTurn, winner: challengeWinner, message: challengeMessage, humanSide, lastMove: challengeLastMove });
     }
-  }, [challengeBoard, challengeTurn, challengeWinner, challengeMessage, humanSide, mode]);
+  }, [challengeBoard, challengeTurn, challengeWinner, challengeMessage, humanSide, challengeLastMove, mode]);
 
   const challengeLegalDestSet = useMemo(() => {
     if (!challengeSelected) return new Set();
@@ -1074,6 +1384,7 @@ function Hnefatafl() {
     const { board: next, captured, kingCaptured, kingEscaped } = simulateMove(challengeBoard, from, to, side);
     setChallengeBoard(next);
     setChallengeSelected(null);
+    setChallengeLastMove({ from, to });
 
     if (kingEscaped) {
       setChallengeWinner("def");
@@ -1148,6 +1459,7 @@ function Hnefatafl() {
     setChallengeBoard(initialBoard());
     setChallengeTurn("att");
     setChallengeSelected(null);
+    setChallengeLastMove(null);
     setChallengeWinner(null);
     setChallengeMessage("");
     setHumanSide(null); // back to the side-select screen — "let the player choose each game"
@@ -1162,6 +1474,7 @@ function Hnefatafl() {
     setChallengeBoard(initialBoard());
     setChallengeTurn("att");
     setChallengeSelected(null);
+    setChallengeLastMove(null);
     setChallengeWinner(null);
     setChallengeMessage(side === "att" ? "Your move." : "The AI is thinking...");
   }
@@ -1277,13 +1590,27 @@ function Hnefatafl() {
         <button onClick={() => setShowIntro(true)} style={pillStyle(t, false)} title="Watch the intro again">
           🎬
         </button>
-        <button onClick={devResetQuota} style={pillStyle(t, false)} title="DEV ONLY — reset today's freemium quota and Pro status">
+        <button onClick={devResetQuota} style={pillStyle(t, false)} title="DEV ONLY — reset today's freemium quota">
           🔧 {freemium.playCount}/{FREE_GAMES_PER_MODE_PER_DAY} · {freemium.challengeCount}/{FREE_GAMES_PER_MODE_PER_DAY}{isPro ? " · PRO" : ""}
+        </button>
+        <button onClick={devToggleProLocal} style={pillStyle(t, false)} title="DEV ONLY — flip Pro status locally, no Worker call">
+          🧪 {isPro ? "Un-Pro" : "Simulate Pro"}
         </button>
       </div>
 
       {mode === "play" && playGateActive && (
-        <FreemiumGate t={t} modeLabel="Play" onUnlock={unlockPro} />
+        <FreemiumGate
+          t={t}
+          modeLabel="Play"
+          onUnlock={startCheckout}
+          unlocking={checkoutBusy}
+          restoreEmail={restoreEmail}
+          setRestoreEmail={setRestoreEmail}
+          restoreStatus={restoreStatus}
+          onSubmitRestore={submitRestoreEmail}
+          showRestoreForm={showRestoreForm}
+          setShowRestoreForm={setShowRestoreForm}
+        />
       )}
 
       {mode === "play" && !playGateActive && (
@@ -1312,6 +1639,7 @@ function Hnefatafl() {
           const restricted = isRestricted(r, c);
           const isDest = legalDestSet.has(key(r, c));
           const isSelected = selected && selected.r === r && selected.c === c;
+          const isLastMove = lastMove && ((lastMove.from.r === r && lastMove.from.c === c) || (lastMove.to.r === r && lastMove.to.c === c));
           const pieceIsKing = piece === "king";
           const pieceSide = piece === "king" ? "def" : piece;
           const clickable = isDest || (piece && (piece === turn || (pieceIsKing && turn === "def")));
@@ -1327,7 +1655,9 @@ function Hnefatafl() {
                 background: restricted ? t.restricted : "transparent",
                 boxShadow: isDest
                   ? `inset 0 0 0 2px ${t.accent}`
-                  : (restricted ? "none" : "none"),
+                  : isLastMove
+                  ? "inset 0 0 0 2px #e8c468"
+                  : "none",
                 display: "flex", alignItems: "center", justifyContent: "center", position: "relative",
               }}>
                 {restricted && !piece && (
@@ -1379,7 +1709,11 @@ function Hnefatafl() {
           <div style={{ fontSize: 18, fontWeight: 800, color: t.accent, marginBottom: 6 }}>
             {winner === "def" ? "Swedes win — the king is free." : "Muscovites win — the king has fallen."}
           </div>
-          <button onClick={reset} style={{ ...btnStyle(t, false, true), marginTop: 8 }}>Play Again</button>
+          <div style={{ display: "flex", gap: 8, justifyContent: "center", marginTop: 8, flexWrap: "wrap" }}>
+            <button onClick={reset} style={btnStyle(t, false, true)}>Play Again</button>
+            <button onClick={() => handleShareVictory(winner, `${moveCount} moves`)} style={btnStyle(t, false)}>📤 Share</button>
+          </div>
+          {shareStatus && <div style={{ fontSize: 12, color: t.muted, marginTop: 8 }}>{shareStatus}</div>}
         </div>
       )}
 
@@ -1394,7 +1728,18 @@ function Hnefatafl() {
       )}
 
       {mode === "challenge" && challengeGateActive && (
-        <FreemiumGate t={t} modeLabel="Challenge" onUnlock={unlockPro} />
+        <FreemiumGate
+          t={t}
+          modeLabel="Challenge"
+          onUnlock={startCheckout}
+          unlocking={checkoutBusy}
+          restoreEmail={restoreEmail}
+          setRestoreEmail={setRestoreEmail}
+          restoreStatus={restoreStatus}
+          onSubmitRestore={submitRestoreEmail}
+          showRestoreForm={showRestoreForm}
+          setShowRestoreForm={setShowRestoreForm}
+        />
       )}
 
       {mode === "challenge" && !challengeGateActive && !humanSide && (
@@ -1438,6 +1783,7 @@ function Hnefatafl() {
           const restricted = isRestricted(r, c);
           const isDest = challengeLegalDestSet.has(key(r, c));
           const isSelected = challengeSelected && challengeSelected.r === r && challengeSelected.c === c;
+          const isLastMove = challengeLastMove && ((challengeLastMove.from.r === r && challengeLastMove.from.c === c) || (challengeLastMove.to.r === r && challengeLastMove.to.c === c));
           const pieceIsKing = piece === "king";
           const pieceSide = piece === "king" ? "def" : piece;
           const clickable = !aiThinking && challengeTurn === humanSide && (isDest || (piece && (piece === challengeTurn || (pieceIsKing && challengeTurn === "def"))));
@@ -1451,7 +1797,7 @@ function Hnefatafl() {
               <div style={{
                 width: "92%", height: "92%", borderRadius: 4,
                 background: restricted ? t.restricted : "transparent",
-                boxShadow: isDest ? `inset 0 0 0 2px ${t.accent}` : "none",
+                boxShadow: isDest ? `inset 0 0 0 2px ${t.accent}` : isLastMove ? "inset 0 0 0 2px #e8c468" : "none",
                 display: "flex", alignItems: "center", justifyContent: "center", position: "relative",
               }}>
                 {restricted && !piece && (
@@ -1498,7 +1844,13 @@ function Hnefatafl() {
           <div style={{ fontSize: 18, fontWeight: 800, color: t.accent, marginBottom: 6 }}>
             {challengeWinner === humanSide ? "You win!" : "The AI wins."}
           </div>
-          <button onClick={challengeReset} style={{ ...btnStyle(t, false, true), marginTop: 8 }}>Play Again</button>
+          <div style={{ display: "flex", gap: 8, justifyContent: "center", marginTop: 8, flexWrap: "wrap" }}>
+            <button onClick={challengeReset} style={btnStyle(t, false, true)}>Play Again</button>
+            {challengeWinner === humanSide && (
+              <button onClick={() => handleShareVictory(challengeWinner, "AI defeated")} style={btnStyle(t, false)}>📤 Share</button>
+            )}
+          </div>
+          {shareStatus && <div style={{ fontSize: 12, color: t.muted, marginTop: 8 }}>{shareStatus}</div>}
         </div>
       )}
 
