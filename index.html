@@ -1091,12 +1091,200 @@ const HNEFATAFL_CRAWL = [
   "He wrote it all down. And so a game older than the Vikings themselves... survives.",
 ];
 
+// Tiny non-interactive board cell for the how-to-play diagrams — reuses the
+// exact same square/piece colour tokens as the real board (t.holeEmpty,
+// t.restricted, t.pegFrom/pegTo, DEF_FROM/DEF_TO, KING_FROM/KING_TO) so the
+// diagrams actually look like this game, not a generic illustration.
+function MiniCell({ t, piece, restricted, cornerGlyph, dim, ring, size = 34 }) {
+  const pieceIsKing = piece === "king";
+  const gradient = pieceIsKing
+    ? `radial-gradient(circle at 35% 30%, ${KING_FROM}, ${KING_TO})`
+    : piece === "att"
+    ? `radial-gradient(circle at 35% 30%, ${t.pegFrom}, ${t.pegTo})`
+    : piece === "def"
+    ? `radial-gradient(circle at 35% 30%, ${DEF_FROM}, ${DEF_TO})`
+    : null;
+  return (
+    <div style={{
+      width: size, height: size, borderRadius: 5,
+      background: restricted ? t.restricted : t.holeEmpty,
+      display: "flex", alignItems: "center", justifyContent: "center",
+      boxShadow: ring ? `inset 0 0 0 2px ${t.accent}` : `inset 0 0 0 1px ${t.panelBorder}`,
+      position: "relative", flexShrink: 0,
+    }}>
+      {restricted && !piece && <span style={{ fontSize: size * 0.5, opacity: 0.55 }}>{cornerGlyph ? "◆" : "♛"}</span>}
+      {piece && (
+        <div style={{
+          width: pieceIsKing ? size * 0.78 : size * 0.7, height: pieceIsKing ? size * 0.78 : size * 0.7,
+          borderRadius: "50%", background: gradient, opacity: dim ? 0.3 : 1,
+          boxShadow: "0 1px 2px rgba(0,0,0,0.5)",
+          display: "flex", alignItems: "center", justifyContent: "center",
+        }}>
+          {pieceIsKing && <span style={{ fontSize: size * 0.42 }}>♛</span>}
+          {dim && <span style={{ position: "absolute", fontSize: size * 0.6, color: "#ff6b5b", fontWeight: 900 }}>✕</span>}
+        </div>
+      )}
+    </div>
+  );
+}
+const DiagramCaption = ({ t, children }) => (
+  <div style={{ fontSize: 11, color: t.muted, textAlign: "center", marginTop: 6, lineHeight: 1.4, maxWidth: 140 }}>{children}</div>
+);
+
+// Shared 3x3 grid renderer — every capture diagram below is the same shape:
+// the piece being captured sits in the centre, and only the 4 orthogonal
+// neighbours are ever relevant. Keeping all three examples on this identical
+// grid (rather than a different layout per rule) is what makes "captures
+// only happen in a straight line, never diagonally" visually obvious —
+// the untouched diagonal corners are doing that work in every diagram.
+function Grid3x3({ t, cells }) {
+  return (
+    <div style={{ display: "inline-flex", flexDirection: "column", gap: 3 }}>
+      {cells.map((row, i) => (
+        <div key={i} style={{ display: "flex", gap: 3 }}>
+          {row.map((cell, j) => <MiniCell key={j} t={t} {...cell} />)}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// Two capture examples on the identical grid: a standard two-piece sandwich,
+// and a single piece using a hostile corner/throne as its "second piece" —
+// per resolveCaptures() above, a restricted square is just as hostile as an
+// enemy piece for this purpose.
+function CaptureDiagram({ t }) {
+  const twoPieceCells = [
+    [{}, {}, {}],
+    [{ piece: "att", ring: true }, { piece: "def", dim: true }, { piece: "att", ring: true }],
+    [{}, {}, {}],
+  ];
+  const hostileSquareCells = [
+    [{}, { restricted: true, cornerGlyph: true, ring: true }, {}],
+    [{}, { piece: "def", dim: true }, {}],
+    [{}, { piece: "att", ring: true }, {}],
+  ];
+  return (
+    <div style={{ display: "flex", flexWrap: "wrap", gap: 20, justifyContent: "center", marginTop: 8 }}>
+      <div style={{ display: "flex", flexDirection: "column", alignItems: "center" }}>
+        <Grid3x3 t={t} cells={twoPieceCells} />
+        <DiagramCaption t={t}>Two Muscovites, directly in line — never diagonally.</DiagramCaption>
+      </div>
+      <div style={{ display: "flex", flexDirection: "column", alignItems: "center" }}>
+        <Grid3x3 t={t} cells={hostileSquareCells} />
+        <DiagramCaption t={t}>A corner or the empty throne counts as the second piece — one Muscovite is enough.</DiagramCaption>
+      </div>
+    </div>
+  );
+}
+
+// King-capture example: surrounded on all 4 orthogonal sides by attackers
+// and/or hostile squares, per checkKingCaptured() above. Same grid as the
+// capture examples above, so it reads as "the same rule, one extra side."
+function KingCaptureDiagram({ t }) {
+  const cells = [
+    [{}, { piece: "att", ring: true }, {}],
+    [{ piece: "att", ring: true }, { piece: "king" }, { piece: "att", ring: true }],
+    [{}, { piece: "att", ring: true }, {}],
+  ];
+  return (
+    <div style={{ display: "flex", flexDirection: "column", alignItems: "center", marginTop: 8 }}>
+      <Grid3x3 t={t} cells={cells} />
+      <DiagramCaption t={t}>Boxed in on all 4 sides — Muscovites win. Throne/corners count the same as an attacker here.</DiagramCaption>
+    </div>
+  );
+}
+
+// Quick-reference rules modal — plain-language summary of the exact logic in
+// legalDestinations / resolveCaptures / checkKingCaptured above, kept in sync
+// with that code rather than a generic description of "Hnefatafl rules" in
+// the abstract (board size, last-stand exception, etc. are all specific
+// choices this implementation makes).
+function HowToPlayModal({ t, onClose }) {
+  const Section = ({ title, children }) => (
+    <div style={{ marginBottom: 18 }}>
+      <div style={{ fontSize: 12, fontWeight: 800, letterSpacing: 1.5, color: t.accent, textTransform: "uppercase", marginBottom: 6 }}>
+        {title}
+      </div>
+      <div style={{ fontSize: 14, lineHeight: 1.65, color: t.text }}>{children}</div>
+    </div>
+  );
+  return (
+    <div
+      onClick={onClose}
+      style={{
+        position: "fixed", inset: 0, zIndex: 2500,
+        background: "rgba(0,0,0,0.6)",
+        display: "flex", alignItems: "center", justifyContent: "center",
+        padding: 16,
+      }}
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        style={{
+          background: t.bg, border: `1px solid ${t.panelBorder}`, borderRadius: 14,
+          maxWidth: 460, width: "100%", maxHeight: "82vh", overflowY: "auto",
+          padding: "22px 22px 20px", boxShadow: "0 20px 60px rgba(0,0,0,0.5)",
+          position: "relative",
+        }}
+      >
+        <button
+          onClick={onClose}
+          aria-label="Close"
+          style={{
+            position: "absolute", top: 14, right: 14, width: 28, height: 28, borderRadius: 999,
+            border: `1px solid ${t.panelBorder}`, background: t.panel, color: t.muted,
+            fontSize: 15, lineHeight: "26px", cursor: "pointer", padding: 0,
+          }}
+        >
+          ✕
+        </button>
+
+        <div style={{ fontSize: 11, letterSpacing: 3, color: t.muted, fontWeight: 700, marginBottom: 4 }}>
+          QUICK REFERENCE
+        </div>
+        <h2 style={{ fontSize: 20, fontWeight: 800, margin: "0 0 18px", textTransform: "uppercase", letterSpacing: 0.5 }}>
+          How to Play
+        </h2>
+
+        <Section title="The Sides">
+          <strong>Swedes</strong> (teal) defend the King, who starts on the throne at the centre of the board.{" "}
+          <strong>Muscovites</strong> (gold) surround the board on all four edges and attack. Muscovites always move first.
+        </Section>
+
+        <Section title="Movement">
+          Every piece moves like a rook — any number of empty squares, straight up, down, left, or right. No diagonals, and no jumping over other pieces.
+        </Section>
+
+        <Section title="The Throne & Corners">
+          The centre throne and the four corners are restricted squares. Only the King may ever land on them — everyone else can pass over the empty throne but can't stop there or on a corner.
+        </Section>
+
+        <Section title="Capturing">
+          Sandwich an enemy piece between two of your own — or between one of your pieces and a hostile restricted square (empty throne or a corner) — and it's captured. You must move into position to close the trap; walking into a sandwich yourself is always safe.
+          <CaptureDiagram t={t} />
+        </Section>
+
+        <Section title="The King">
+          The King fights alongside his Swedes and can act as one side of a sandwich against a Muscovite. He's captured when surrounded on all 4 sides by attackers and/or hostile squares. The board edge normally shields him — <em>except</em> when he's the very last defender standing, at which point the edge no longer counts as safe either.
+          <KingCaptureDiagram t={t} />
+        </Section>
+
+        <Section title="Winning">
+          Swedes win the instant the King reaches any corner. Muscovites win by capturing the King.
+        </Section>
+      </div>
+    </div>
+  );
+}
+
 function Hnefatafl() {
   const [themeKey, setThemeKey] = useState("dark");
   const t = THEMES[themeKey];
   const [showIntro, setShowIntro] = useState(() => {
     try { return localStorage.getItem(INTRO_SEEN_KEY) !== "1"; } catch (e) { return true; }
   });
+  const [showHowTo, setShowHowTo] = useState(false);
   function dismissIntro() {
     try { localStorage.setItem(INTRO_SEEN_KEY, "1"); } catch (e) { /* ignore */ }
     setShowIntro(false);
@@ -1582,6 +1770,8 @@ function Hnefatafl() {
         />
       )}
 
+      {showHowTo && <HowToPlayModal t={t} onClose={() => setShowHowTo(false)} />}
+
       <style>{`
         @keyframes msgPop {
           0% { opacity: 0; transform: translate(-50%, -50%) scale(0.6); }
@@ -1677,6 +1867,9 @@ function Hnefatafl() {
         <span style={{ width: 1, height: 20, background: t.panelBorder }} />
         <button onClick={() => setShowIntro(true)} style={pillStyle(t, false)} title="Watch the intro again">
           🎬
+        </button>
+        <button onClick={() => setShowHowTo(true)} style={pillStyle(t, false)} title="How to play">
+          📖 How to Play
         </button>
         <button onClick={devResetQuota} style={pillStyle(t, false)} title="DEV ONLY — reset today's freemium quota">
           🔧 {freemium.playCount}/{FREE_GAMES_PER_MODE_PER_DAY} · {freemium.challengeCount}/{FREE_GAMES_PER_MODE_PER_DAY}{isPro ? " · PRO" : ""}
