@@ -691,6 +691,341 @@ function clearChallengeSave() {
   try { localStorage.removeItem(CHALLENGE_SAVE_KEY); } catch (e) { /* ignore */ }
 }
 
+// ---------- Online play (Phase 1: play-once invite link) ----------
+// Talks to a SEPARATE Cloudflare Worker (ancient-games-online-worker.js) —
+// deliberately not the Stripe worker, no shared code or KV. See that
+// file's header comment for the full security model. Free, unmetered, no
+// account required for phase 1 — the invite token itself is the only
+// gate, matching the "fog of war" design agreed on: nothing here is
+// discoverable, only reachable by whoever was actually sent the link.
+//
+// TODO before shipping: replace with the real deployed Worker URL once
+// it's live (Workers → Deploy, then the *.workers.dev URL or a custom
+// route). Everything below is written against the API contract that
+// Worker implements, but it obviously can't reach a placeholder host.
+const ONLINE_API_BASE = "https://ancient-games-online.emblen-scott.workers.dev";
+const ONLINE_GAME_STORAGE_KEY = "hnefatafl_online_game_v1";
+
+function loadOnlineGameRecord() {
+  try {
+    const raw = localStorage.getItem(ONLINE_GAME_STORAGE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch (e) { return null; }
+}
+function saveOnlineGameRecord(rec) {
+  try { localStorage.setItem(ONLINE_GAME_STORAGE_KEY, JSON.stringify(rec)); } catch (e) { /* ignore */ }
+}
+function clearOnlineGameRecord() {
+  try { localStorage.removeItem(ONLINE_GAME_STORAGE_KEY); } catch (e) { /* ignore */ }
+}
+function getInviteTokenFromUrl() {
+  try { return new URLSearchParams(window.location.search).get("invite"); } catch (e) { return null; }
+}
+function stripInviteFromUrl() {
+  try {
+    const url = new URL(window.location.href);
+    url.searchParams.delete("invite");
+    window.history.replaceState({}, "", url.toString());
+  } catch (e) { /* ignore */ }
+}
+async function onlineApiGet(path) {
+  const res = await fetch(`${ONLINE_API_BASE}${path}`);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+  return data;
+}
+async function onlineApiPost(path, body, secret) {
+  const headers = { "Content-Type": "application/json" };
+  if (secret) headers["X-Player-Secret"] = secret;
+  const res = await fetch(`${ONLINE_API_BASE}${path}`, { method: "POST", headers, body: JSON.stringify(body || {}) });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+  return data;
+}
+
+// Deliberately plainer visual treatment than Play/Challenge for phase 1 —
+// no double-rope frame, no runic border, no share-card canvas render. Same
+// piece colours and restricted-square glyphs so it doesn't look like a
+// different app, just a simpler board chrome. Worth revisiting once the
+// feature's proven itself with real friend-pairs rather than polishing it
+// up front.
+function OnlineGameView({ t, ruleVariant }) {
+  const [phase, setPhase] = useState("loading"); // loading | menu | invitePending | joinPreview | active
+  const [myRecord, setMyRecord] = useState(() => loadOnlineGameRecord());
+  const [game, setGame] = useState(null);
+  const [inviteUrl, setInviteUrl] = useState("");
+  const [joinPreview, setJoinPreview] = useState(null);
+  const [joinToken, setJoinToken] = useState(null);
+  const [selected, setSelected] = useState(null);
+  const [errorMsg, setErrorMsg] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [copyLabel, setCopyLabel] = useState("Copy Link");
+
+  // ---- Initial routing: resume a saved game, or preview an invite link ----
+  useEffect(() => {
+    (async () => {
+      if (myRecord && myRecord.gameId) {
+        try {
+          const state = await onlineApiGet(`/games/${myRecord.gameId}/state`);
+          setGame(state);
+          setPhase(state.status === "waiting" ? "invitePending" : "active");
+          return;
+        } catch (e) {
+          // Saved game is gone/stale (expired, server reset, etc.) — don't
+          // get stuck, just clear it and fall through to the normal flow.
+          clearOnlineGameRecord();
+          setMyRecord(null);
+        }
+      }
+      const token = getInviteTokenFromUrl();
+      if (token) {
+        try {
+          const preview = await onlineApiGet(`/invite/${token}`);
+          setJoinToken(token);
+          setJoinPreview(preview);
+          setPhase("joinPreview");
+          return;
+        } catch (e) {
+          setErrorMsg("That invite link isn't valid anymore — ask your friend to send a new one.");
+          stripInviteFromUrl();
+        }
+      }
+      setPhase("menu");
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // ---- Polling while waiting for a guest, or while a game is active ----
+  useEffect(() => {
+    if (phase !== "invitePending" && phase !== "active") return;
+    if (!myRecord?.gameId) return;
+    const timer = setInterval(async () => {
+      try {
+        const state = await onlineApiGet(`/games/${myRecord.gameId}/state`);
+        setGame(state);
+        if (phase === "invitePending" && state.status === "active") setPhase("active");
+      } catch (e) { /* transient network hiccup — just try again next tick */ }
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [phase, myRecord]);
+
+  async function createInvite() {
+    setBusy(true);
+    setErrorMsg("");
+    try {
+      const res = await onlineApiPost("/invite/create", { variant: ruleVariant.key });
+      const rec = { gameId: res.gameId, secret: res.hostSecret, side: "att", variant: res.variant };
+      saveOnlineGameRecord(rec);
+      setMyRecord(rec);
+      setInviteUrl(res.url);
+      setPhase("invitePending");
+    } catch (e) {
+      setErrorMsg(e.message || "Couldn't create an invite right now.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function joinGame() {
+    if (!joinToken) return;
+    setBusy(true);
+    setErrorMsg("");
+    try {
+      const res = await onlineApiPost(`/invite/${joinToken}/redeem`, {});
+      const rec = { gameId: res.gameId, secret: res.guestSecret, side: res.guestSide, variant: res.variant };
+      saveOnlineGameRecord(rec);
+      setMyRecord(rec);
+      stripInviteFromUrl();
+      const state = await onlineApiGet(`/games/${res.gameId}/state`);
+      setGame(state);
+      setPhase("active");
+    } catch (e) {
+      setErrorMsg(e.message || "Couldn't join that game — the link may have just been used.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function leaveGame() {
+    clearOnlineGameRecord();
+    setMyRecord(null);
+    setGame(null);
+    setSelected(null);
+    setPhase("menu");
+  }
+
+  async function shareInvite() {
+    try {
+      if (navigator.share) await navigator.share({ title: "Hnefatafl", text: "Join me for a game of Hnefatafl:", url: inviteUrl });
+      else await copyInvite();
+    } catch (e) { /* user cancelled the share sheet — not an error */ }
+  }
+  async function copyInvite() {
+    try {
+      await navigator.clipboard.writeText(inviteUrl);
+      setCopyLabel("Copied!");
+      setTimeout(() => setCopyLabel("Copy Link"), 1800);
+    } catch (e) { /* clipboard permission denied — link is still shown on screen to copy manually */ }
+  }
+
+  const variant = RULE_VARIANTS[game?.variant] || ruleVariant;
+  const legalDestSet = useMemo(() => {
+    if (!selected || !game || game.turn !== myRecord?.side) return new Set();
+    return new Set(legalDestinations(game.board, selected.r, selected.c, variant).map(([r, c]) => key(r, c)));
+  }, [selected, game, myRecord, variant]);
+
+  async function handleCellClick(r, c) {
+    if (!game || game.status !== "active" || game.turn !== myRecord?.side) return;
+    const piece = game.board[r][c];
+    const mySideOwnsPiece = piece === myRecord.side || (piece === "king" && myRecord.side === "def");
+
+    if (selected) {
+      if (legalDestSet.has(key(r, c))) {
+        setBusy(true);
+        setErrorMsg("");
+        try {
+          const updated = await onlineApiPost(`/games/${myRecord.gameId}/move`, { from: selected, to: { r, c } }, myRecord.secret);
+          setGame(updated);
+        } catch (e) {
+          setErrorMsg(e.message || "That move didn't go through — the board may have just changed.");
+        } finally {
+          setSelected(null);
+          setBusy(false);
+        }
+        return;
+      }
+      if (mySideOwnsPiece) { setSelected({ r, c }); return; }
+      setSelected(null);
+      return;
+    }
+    if (mySideOwnsPiece) setSelected({ r, c });
+  }
+
+  const wrap = { display: "flex", flexDirection: "column", alignItems: "center", width: "100%", maxWidth: 460 };
+
+  if (phase === "loading") {
+    return <div style={{ ...wrap, color: t.muted, fontSize: 13, padding: 30 }}>Loading…</div>;
+  }
+
+  if (phase === "menu") {
+    return (
+      <div style={wrap}>
+        <div style={{ fontSize: 14, color: t.text, textAlign: "center", lineHeight: 1.6, marginBottom: 16 }}>
+          Send a friend a private link and play a game together — free, no account needed. Only someone with the exact link can join; there's no public lobby or search.
+        </div>
+        <button onClick={createInvite} disabled={busy} style={{ ...btnStyle(t, busy, true), padding: "12px 22px", fontSize: 14 }}>
+          {busy ? "Creating…" : "🤝 Invite a Friend"}
+        </button>
+        {errorMsg && <div style={{ color: "#ff6b5b", fontSize: 12, marginTop: 12, textAlign: "center" }}>{errorMsg}</div>}
+      </div>
+    );
+  }
+
+  if (phase === "joinPreview") {
+    return (
+      <div style={wrap}>
+        <div style={{ fontSize: 15, color: t.text, textAlign: "center", lineHeight: 1.6, marginBottom: 16 }}>
+          You've been invited to a game of Hnefatafl{joinPreview?.variant ? ` (${RULE_VARIANTS[joinPreview.variant]?.name || joinPreview.variant} rules)` : ""}.
+        </div>
+        <button onClick={joinGame} disabled={busy} style={{ ...btnStyle(t, busy, true), padding: "12px 22px", fontSize: 14 }}>
+          {busy ? "Joining…" : "⚔️ Join Game"}
+        </button>
+        {errorMsg && <div style={{ color: "#ff6b5b", fontSize: 12, marginTop: 12, textAlign: "center" }}>{errorMsg}</div>}
+      </div>
+    );
+  }
+
+  if (phase === "invitePending") {
+    return (
+      <div style={wrap}>
+        <div style={{ fontSize: 14, color: t.text, textAlign: "center", marginBottom: 14 }}>
+          Waiting for your friend to open the link and join…
+        </div>
+        <div style={{
+          width: "100%", padding: "10px 12px", borderRadius: 8, border: `1px solid ${t.panelBorder}`,
+          background: t.panel, color: t.muted, fontSize: 12, wordBreak: "break-all", marginBottom: 10, textAlign: "center",
+        }}>
+          {inviteUrl}
+        </div>
+        <div style={{ display: "flex", gap: 8 }}>
+          <button onClick={shareInvite} style={{ ...btnStyle(t, false), fontSize: 13 }}>📤 Share</button>
+          <button onClick={copyInvite} style={{ ...btnStyle(t, false), fontSize: 13 }}>{copyLabel}</button>
+          <button onClick={leaveGame} style={{ ...btnStyle(t, false), fontSize: 13 }}>Cancel</button>
+        </div>
+      </div>
+    );
+  }
+
+  // phase === "active" (also covers a just-finished game, still shown on the board)
+  if (!game) return <div style={{ ...wrap, color: t.muted, fontSize: 13, padding: 30 }}>Loading…</div>;
+
+  const mySide = myRecord?.side;
+  const myTurn = game.status === "active" && game.turn === mySide;
+  const CELL = 30;
+  const BOARD_PX = CELL * SIZE;
+
+  return (
+    <div style={wrap}>
+      <div style={{ fontSize: 13, color: t.text, textAlign: "center", marginBottom: 10 }}>
+        You are playing <strong>{mySide === "att" ? "Muscovites" : "Swedes"}</strong>.{" "}
+        {game.status === "finished"
+          ? (game.winner === mySide ? "You won!" : "Your friend won.")
+          : myTurn ? "Your move." : "Waiting for your friend's move…"}
+      </div>
+
+      <div style={{
+        position: "relative", width: BOARD_PX, height: BOARD_PX, background: t.holeEmpty,
+        border: `2px solid ${t.panelBorder}`, borderRadius: 6, display: "grid",
+        gridTemplateColumns: `repeat(${SIZE}, ${CELL}px)`, gridTemplateRows: `repeat(${SIZE}, ${CELL}px)`,
+      }}>
+        {game.board.map((row, r) => row.map((piece, c) => {
+          const restricted = isRestricted(r, c);
+          const isDest = legalDestSet.has(key(r, c));
+          const isSelected = selected && selected.r === r && selected.c === c;
+          const lastMove = game.moveHistory?.[game.moveHistory.length - 1];
+          const isLastMove = lastMove && ((lastMove.from.r === r && lastMove.from.c === c) || (lastMove.to.r === r && lastMove.to.c === c));
+          const pieceIsKing = piece === "king";
+          const pieceSide = piece === "king" ? "def" : piece;
+          const size = 24;
+          return (
+            <div
+              key={`${r}-${c}`}
+              onClick={() => handleCellClick(r, c)}
+              style={{
+                width: CELL, height: CELL, display: "flex", alignItems: "center", justifyContent: "center",
+                background: restricted ? t.restricted : "transparent",
+                boxShadow: isDest ? `inset 0 0 0 2px ${t.accent}` : isLastMove ? "inset 0 0 0 2px #e8c468" : "none",
+                cursor: myTurn ? "pointer" : "default",
+              }}
+            >
+              {restricted && !piece && <span style={{ fontSize: size * 0.5, opacity: 0.55 }}>{isCorner(r, c) ? "◆" : "♛"}</span>}
+              {piece && (
+                <div style={{
+                  width: pieceIsKing ? size * 1.15 : size, height: pieceIsKing ? size * 1.15 : size, borderRadius: "50%",
+                  background: pieceIsKing
+                    ? `radial-gradient(circle at 35% 30%, ${KING_FROM}, ${KING_TO})`
+                    : pieceSide === "att"
+                    ? `radial-gradient(circle at 35% 30%, ${t.pegFrom}, ${t.pegTo})`
+                    : `radial-gradient(circle at 35% 30%, ${DEF_FROM}, ${DEF_TO})`,
+                  boxShadow: isSelected ? `0 0 0 2px ${t.accent}` : "0 1px 2px rgba(0,0,0,0.5)",
+                  display: "flex", alignItems: "center", justifyContent: "center",
+                }}>
+                  {pieceIsKing && <span style={{ fontSize: size * 0.55 }}>♛</span>}
+                </div>
+              )}
+            </div>
+          );
+        }))}
+      </div>
+
+      {errorMsg && <div style={{ color: "#ff6b5b", fontSize: 12, marginTop: 10, textAlign: "center" }}>{errorMsg}</div>}
+      <button onClick={leaveGame} style={{ ...btnStyle(t, false), fontSize: 12, marginTop: 14 }}>
+        {game.status === "finished" ? "Leave Game" : "Forfeit & Leave"}
+      </button>
+    </div>
+  );
+}
+
 // ---------- Freemium daily quota ----------
 // 3 completed games per day, Play and Challenge tracked separately (6
 // total). Resets don't count — only a real win/loss increments the
@@ -1760,7 +2095,7 @@ function Hnefatafl() {
     setMessage("Muscovites move first — tap a dark piece.");
   }, [isPro, freemium.playCount]);
 
-  const [mode, setMode] = useState("challenge"); // "play" | "challenge" — Challenge is the default landing mode
+  const [mode, setMode] = useState(() => (getInviteTokenFromUrl() ? "online" : "challenge")); // "play" | "challenge" | "online" — Challenge is the default landing mode, unless an invite link brought you here
 
   // Pro tone picker — same interaction as Jumpin' Pin: tapping a locked
   // tone shows a brief upsell toast instead of switching, rather than
@@ -2016,7 +2351,7 @@ function Hnefatafl() {
         <span style={{ width: 1, height: 20, background: t.panelBorder }} />
         <button onClick={() => setMode("play")} style={pillStyle(t, mode === "play")}>Play</button>
         <button onClick={() => setMode("challenge")} style={pillStyle(t, mode === "challenge")}>🤖 Challenge</button>
-        {/* Sandbox removed — this slot is reserved for "Challenge a Friend to a Game" once that's built */}
+        <button onClick={() => setMode("online")} style={pillStyle(t, mode === "online")}>🤝 Online</button>
         <span style={{ width: 1, height: 20, background: t.panelBorder }} />
         <button onClick={() => setShowIntro(true)} style={pillStyle(t, false)} title="Watch the intro again">
           🎬
@@ -2370,6 +2705,8 @@ function Hnefatafl() {
       </div>
       </>
       )}
+
+      {mode === "online" && <OnlineGameView t={t} ruleVariant={ruleVariant} />}
 
     </div>
   );
