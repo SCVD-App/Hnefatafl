@@ -749,7 +749,7 @@ async function onlineApiPost(path, body, secret) {
 // different app, just a simpler board chrome. Worth revisiting once the
 // feature's proven itself with real friend-pairs rather than polishing it
 // up front.
-function OnlineGameView({ t, ruleVariant }) {
+function OnlineGameView({ t, ruleVariant, isPro, onlineCount, onGateNeeded, onGameFinished }) {
   const [phase, setPhase] = useState("loading"); // loading | menu | invitePending | joinPreview | active
   const [myRecord, setMyRecord] = useState(() => loadOnlineGameRecord());
   const [game, setGame] = useState(null);
@@ -761,13 +761,37 @@ function OnlineGameView({ t, ruleVariant }) {
   const [busy, setBusy] = useState(false);
   const [copyLabel, setCopyLabel] = useState("Copy Link");
 
+  // Counts a completed game exactly once, and only a genuine transition
+  // into "finished" — never a resumed game that was already finished when
+  // first loaded (that's a reconnect, not a new result; same "reset never
+  // penalises" spirit as the Play/Challenge counters). prevFinishedRef
+  // starts at null specifically so the very first state this component
+  // ever sees (fresh load OR resume) just sets the baseline without
+  // counting, regardless of which phase of the game it walks in on.
+  const prevFinishedRef = useRef(null);
+  function setGameState(newState) {
+    setGame(newState);
+    if (!newState) return;
+    const isFinished = newState.status === "finished";
+    if (prevFinishedRef.current === null) {
+      prevFinishedRef.current = isFinished;
+      return;
+    }
+    if (isFinished && !prevFinishedRef.current) {
+      prevFinishedRef.current = true;
+      if (typeof onGameFinished === "function") onGameFinished();
+    } else {
+      prevFinishedRef.current = isFinished;
+    }
+  }
+
   // ---- Initial routing: resume a saved game, or preview an invite link ----
   useEffect(() => {
     (async () => {
       if (myRecord && myRecord.gameId) {
         try {
           const state = await onlineApiGet(`/games/${myRecord.gameId}/state`);
-          setGame(state);
+          setGameState(state);
           setPhase(state.status === "waiting" ? "invitePending" : "active");
           return;
         } catch (e) {
@@ -802,14 +826,18 @@ function OnlineGameView({ t, ruleVariant }) {
     const timer = setInterval(async () => {
       try {
         const state = await onlineApiGet(`/games/${myRecord.gameId}/state`);
-        setGame(state);
+        setGameState(state);
         if (phase === "invitePending" && state.status === "active") setPhase("active");
       } catch (e) { /* transient network hiccup — just try again next tick */ }
-    }, 3000);
+    }, 5000); // 5s not 3s — halves read volume against Cloudflare's KV free-tier daily cap for barely any perceptible lag on a turn-based game
     return () => clearInterval(timer);
   }, [phase, myRecord]);
 
   async function createInvite() {
+    if (!isPro && onlineCount >= FREE_GAMES_PER_MODE_PER_DAY) {
+      onGateNeeded && onGateNeeded();
+      return;
+    }
     setBusy(true);
     setErrorMsg("");
     try {
@@ -818,6 +846,7 @@ function OnlineGameView({ t, ruleVariant }) {
       saveOnlineGameRecord(rec);
       setMyRecord(rec);
       setInviteUrl(res.url);
+      prevFinishedRef.current = null; // fresh game — re-baseline the finish counter
       setPhase("invitePending");
     } catch (e) {
       setErrorMsg(e.message || "Couldn't create an invite right now.");
@@ -828,6 +857,10 @@ function OnlineGameView({ t, ruleVariant }) {
 
   async function joinGame() {
     if (!joinToken) return;
+    if (!isPro && onlineCount >= FREE_GAMES_PER_MODE_PER_DAY) {
+      onGateNeeded && onGateNeeded();
+      return;
+    }
     setBusy(true);
     setErrorMsg("");
     try {
@@ -836,8 +869,9 @@ function OnlineGameView({ t, ruleVariant }) {
       saveOnlineGameRecord(rec);
       setMyRecord(rec);
       stripInviteFromUrl();
+      prevFinishedRef.current = null; // fresh game — re-baseline the finish counter
       const state = await onlineApiGet(`/games/${res.gameId}/state`);
-      setGame(state);
+      setGameState(state);
       setPhase("active");
     } catch (e) {
       setErrorMsg(e.message || "Couldn't join that game — the link may have just been used.");
@@ -851,6 +885,7 @@ function OnlineGameView({ t, ruleVariant }) {
     setMyRecord(null);
     setGame(null);
     setSelected(null);
+    prevFinishedRef.current = null;
     setPhase("menu");
   }
 
@@ -885,7 +920,7 @@ function OnlineGameView({ t, ruleVariant }) {
         setErrorMsg("");
         try {
           const updated = await onlineApiPost(`/games/${myRecord.gameId}/move`, { from: selected, to: { r, c } }, myRecord.secret);
-          setGame(updated);
+          setGameState(updated);
         } catch (e) {
           setErrorMsg(e.message || "That move didn't go through — the board may have just changed.");
         } finally {
@@ -908,10 +943,14 @@ function OnlineGameView({ t, ruleVariant }) {
   }
 
   if (phase === "menu") {
+    const remaining = Math.max(0, FREE_GAMES_PER_MODE_PER_DAY - onlineCount);
     return (
       <div style={wrap}>
-        <div style={{ fontSize: 14, color: t.text, textAlign: "center", lineHeight: 1.6, marginBottom: 16 }}>
-          Send a friend a private link and play a game together — free, no account needed. Only someone with the exact link can join; there's no public lobby or search.
+        <div style={{ fontSize: 14, color: t.text, textAlign: "center", lineHeight: 1.6, marginBottom: 10 }}>
+          Send a friend a private link and play a game together — no account needed. Only someone with the exact link can join; there's no public lobby or search.
+        </div>
+        <div style={{ fontSize: 12, color: t.muted, textAlign: "center", marginBottom: 16 }}>
+          {isPro ? "Unlimited online games — thanks for going Pro." : `${remaining} of ${FREE_GAMES_PER_MODE_PER_DAY} free online games left today.`}
         </div>
         <button onClick={createInvite} disabled={busy} style={{ ...btnStyle(t, busy, true), padding: "12px 22px", fontSize: 14 }}>
           {busy ? "Creating…" : "🤝 Invite a Friend"}
@@ -1047,10 +1086,14 @@ function loadFreemiumState() {
   try {
     const raw = localStorage.getItem(FREEMIUM_KEY);
     const parsed = raw ? JSON.parse(raw) : null;
-    if (!parsed || parsed.date !== today) return { date: today, playCount: 0, challengeCount: 0 };
-    return parsed;
+    if (!parsed || parsed.date !== today) return { date: today, playCount: 0, challengeCount: 0, onlineCount: 0 };
+    // onlineCount didn't exist before online mode shipped — old saved state
+    // from before this update won't have it, so default it in rather than
+    // leave it undefined (which would make every >= comparison false and
+    // silently grant unlimited online games to existing installs).
+    return { onlineCount: 0, ...parsed };
   } catch (e) {
-    return { date: today, playCount: 0, challengeCount: 0 };
+    return { date: today, playCount: 0, challengeCount: 0, onlineCount: 0 };
   }
 }
 function writeFreemiumState(state) {
@@ -1784,6 +1827,7 @@ function Hnefatafl() {
   const [freemium, setFreemium] = useState(() => loadFreemiumState());
   const [playGateActive, setPlayGateActive] = useState(false);
   const [challengeGateActive, setChallengeGateActive] = useState(false);
+  const [onlineGateActive, setOnlineGateActive] = useState(false);
   const [checkoutBusy, setCheckoutBusy] = useState(false);
   const [restoreEmail, setRestoreEmail] = useState("");
   const [restoreStatus, setRestoreStatus] = useState("");
@@ -1890,12 +1934,20 @@ function Hnefatafl() {
   }, []);
 
   function devResetQuota() {
-    const fresh = { date: todayLocalKey(), playCount: 0, challengeCount: 0 };
+    const fresh = { date: todayLocalKey(), playCount: 0, challengeCount: 0, onlineCount: 0 };
     writeFreemiumState(fresh);
     setFreemium(fresh);
     setPlayGateActive(false);
     setChallengeGateActive(false);
+    setOnlineGateActive(false);
   }
+  // Dev-only escape hatch, console-accessible instead of an on-screen
+  // button. The old version was a plain visible pill any real user could
+  // tap to fully bypass the $2 Pro paywall on Play/Challenge/Online —
+  // worth catching now rather than after it's been quietly used. To reset
+  // your own quota while testing, open DevTools console on the live site
+  // and run: __hnefataflDevReset()
+  useEffect(() => { window.__hnefataflDevReset = devResetQuota; });
 
   // ---------- Share / brag card ----------
   const [shareStatus, setShareStatus] = useState("");
@@ -2359,9 +2411,6 @@ function Hnefatafl() {
         <button onClick={() => setShowHowTo(true)} style={pillStyle(t, false)} title="How to play">
           📖 How to Play
         </button>
-        <button onClick={devResetQuota} style={pillStyle(t, false)} title="DEV ONLY — reset today's freemium quota">
-          🔧 {freemium.playCount}/{FREE_GAMES_PER_MODE_PER_DAY} · {freemium.challengeCount}/{FREE_GAMES_PER_MODE_PER_DAY}{isPro ? " · PRO" : ""}
-        </button>
         {isPro ? (
           <button disabled style={pillStyle(t, true)}>✓ Pro</button>
         ) : (
@@ -2706,7 +2755,30 @@ function Hnefatafl() {
       </>
       )}
 
-      {mode === "online" && <OnlineGameView t={t} ruleVariant={ruleVariant} />}
+      {mode === "online" && onlineGateActive && (
+        <FreemiumGate
+          t={t} modeLabel="online" onUnlock={startCheckout} unlocking={checkoutBusy}
+          restoreEmail={restoreEmail} setRestoreEmail={setRestoreEmail} restoreStatus={restoreStatus}
+          onSubmitRestore={onSubmitRestore} restoreCode={restoreCode} setRestoreCode={setRestoreCode}
+          onSubmitRestoreCode={onSubmitRestoreCode} showRestoreForm={showRestoreForm} setShowRestoreForm={setShowRestoreForm}
+        />
+      )}
+      {mode === "online" && !onlineGateActive && (
+        <OnlineGameView
+          t={t}
+          ruleVariant={ruleVariant}
+          isPro={isPro}
+          onlineCount={freemium.onlineCount}
+          onGateNeeded={() => setOnlineGateActive(true)}
+          onGameFinished={() => {
+            setFreemium((prev) => {
+              const next = { ...prev, onlineCount: prev.onlineCount + 1 };
+              writeFreemiumState(next);
+              return next;
+            });
+          }}
+        />
+      )}
 
     </div>
   );
