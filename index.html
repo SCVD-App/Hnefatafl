@@ -246,6 +246,65 @@ const RESTRICTED = new Set([THRONE, ...CORNERS].map((p) => key(p.r, p.c)));
 function key(r, c) { return `${r},${c}`; }
 function isRestricted(r, c) { return RESTRICTED.has(key(r, c)); }
 function isCorner(r, c) { return CORNERS.some((p) => p.r === r && p.c === c); }
+function isEdgeSquare(r, c) { return r === 0 || r === SIZE - 1 || c === 0 || c === SIZE - 1; }
+// The single point that decides "has the king reached safety" everywhere in
+// the app (real game, AI simulation, and the how-to-play diagrams' captions)
+// — so an escape-type change in RULE_VARIANTS only ever needs editing here.
+function isEscapeSquare(r, c, variant) {
+  return variant.escape === "edge" ? isEdgeSquare(r, c) : isCorner(r, c);
+}
+
+// ---------- Rule variants ----------
+// Four documented "schools" of Hnefatafl (per the taxonomy used by the
+// Abstract Play community wiki, itself summarising aagenielsen.dk/Fetlar/
+// Copenhagen sources and Mats Winther's "weak king" reading of the
+// Stockholm Historical Museum's interpretation), plus "classic" — the
+// ruleset this app actually shipped with originally (strong king, corner
+// escape, unarmed king). Classic doesn't exactly match any one of the four
+// named schools — it's closest to Imperial Contest but with corner escape
+// instead of edge — so it stays a genuine 5th option rather than being
+// folded into one of them, to avoid silently changing already-live
+// behaviour for existing players/saves.
+//
+// kingStrength: "strong" = must be surrounded on all 4 orthogonal sides (or
+//   3 + edge, once he's the last defender) to be captured. "weak" = captured
+//   exactly like an ordinary piece — sandwiched on two opposite sides.
+// kingArmed: whether the king's own move can close a capture against an
+//   attacker. (He can always be used as the passive anvil in someone else's
+//   capture, in every variant here — that's not in dispute in any source
+//   checked.)
+// escape: "corner" = must reach one of the 4 corners. "edge" = reaching any
+//   edge square is enough.
+// movement: "slide" = every piece moves like a rook. "kingSingleStep" =
+//   the king moves exactly one square at a time; everyone else still
+//   slides. (The source for Papillon's Escape says specifically "the king
+//   is only allowed [to] make single steps" — read here as king-only, not
+//   every piece; worth double-checking against a primary source if this
+//   variant gets serious use, the wording was ambiguous.)
+const RULE_VARIANTS = {
+  classic: {
+    key: "classic", name: "Classic", subtitle: "SCVD's original ruleset",
+    kingStrength: "strong", kingArmed: false, escape: "corner", movement: "slide",
+  },
+  vikingGame: {
+    key: "vikingGame", name: "Copenhagen", subtitle: "Strong armed king · corner escape",
+    kingStrength: "strong", kingArmed: true, escape: "corner", movement: "slide",
+  },
+  historical: {
+    key: "historical", name: "Historical", subtitle: "Weak armed king · edge escape",
+    kingStrength: "weak", kingArmed: true, escape: "edge", movement: "slide",
+  },
+  imperialContest: {
+    key: "imperialContest", name: "Imperial Contest", subtitle: "Strong unarmed king · edge escape",
+    kingStrength: "strong", kingArmed: false, escape: "edge", movement: "slide",
+  },
+  papillon: {
+    key: "papillon", name: "Papillon's Escape", subtitle: "King moves one square at a time",
+    kingStrength: "strong", kingArmed: true, escape: "corner", movement: "kingSingleStep",
+  },
+};
+const DEFAULT_VARIANT_KEY = "classic";
+const RULE_VARIANT_KEY_STORAGE = "hnefatafl_rule_variant_v1";
 
 function initialBoard() {
   const b = Array.from({ length: SIZE }, () => Array(SIZE).fill(null));
@@ -268,20 +327,25 @@ function initialBoard() {
 
 const DIRS = [[-1, 0], [1, 0], [0, -1], [0, 1]];
 
-function legalDestinations(board, r, c) {
+function legalDestinations(board, r, c, variant = RULE_VARIANTS[DEFAULT_VARIANT_KEY]) {
   const piece = board[r][c];
   if (!piece) return [];
   const isKing = piece === "king";
+  const singleStep = isKing && variant.movement === "kingSingleStep";
   const out = [];
   for (const [dr, dc] of DIRS) {
     let nr = r + dr, nc = c + dc;
     while (nr >= 0 && nr < SIZE && nc >= 0 && nc < SIZE && board[nr][nc] === null) {
-      if (isRestricted(nr, nc) && !isKing) { nr += dr; nc += dc; continue; }
+      if (isRestricted(nr, nc) && !isKing) {
+        if (singleStep) break; // not reachable this move — dead end for a one-step piece
+        nr += dr; nc += dc; continue;
+      }
       // (throne/corner squares are simply skipped as landable, but a piece
       // still can't slide PAST an occupied square, and the throne being
       // empty doesn't block sliding through it — corners are dead-ends so
       // this loop just never reaches past them anyway)
       out.push([nr, nc]);
+      if (singleStep) break;
       nr += dr; nc += dc;
     }
   }
@@ -314,7 +378,23 @@ function resolveCaptures(board, r, c, side) {
   return captured;
 }
 
-function checkKingCaptured(board, kingR, kingC, isLastDefender) {
+// Weak-king capture: same mechanism as an ordinary piece — sandwiched
+// between two hostile squares (attacker or restricted square) on ONE
+// straight axis, not all four sides. The board edge never stands in for a
+// piece here (an edge-escape variant would make that a strange rule — the
+// edge is where he's trying to go, not a wall closing in on him).
+function isHostileToKing(board, r, c) {
+  if (r < 0 || r >= SIZE || c < 0 || c >= SIZE) return false;
+  return board[r][c] === "att" || isRestricted(r, c);
+}
+function checkKingCapturedWeak(board, kingR, kingC) {
+  const axes = [[[-1, 0], [1, 0]], [[0, -1], [0, 1]]];
+  return axes.some(([[dr1, dc1], [dr2, dc2]]) =>
+    isHostileToKing(board, kingR + dr1, kingC + dc1) && isHostileToKing(board, kingR + dr2, kingC + dc2)
+  );
+}
+function checkKingCaptured(board, kingR, kingC, isLastDefender, variant = RULE_VARIANTS[DEFAULT_VARIANT_KEY]) {
+  if (variant.kingStrength === "weak") return checkKingCapturedWeak(board, kingR, kingC);
   for (const [dr, dc] of DIRS) {
     const nr = kingR + dr, nc = kingC + dc;
     if (nr < 0 || nr >= SIZE || nc < 0 || nc >= SIZE) {
@@ -418,37 +498,50 @@ function piecesOfSide(board, side) {
   return out;
 }
 
-function allLegalMoves(board, side) {
+function allLegalMoves(board, side, variant = RULE_VARIANTS[DEFAULT_VARIANT_KEY]) {
   const moves = [];
   for (const { r, c } of piecesOfSide(board, side)) {
-    for (const [nr, nc] of legalDestinations(board, r, c)) {
+    for (const [nr, nc] of legalDestinations(board, r, c, variant)) {
       moves.push({ from: { r, c }, to: { r: nr, c: nc } });
     }
   }
   return moves;
 }
 
+// Shared king-armed gate — the ONE place that decides whether the piece
+// that just moved is allowed to close a capture. Both the human move path
+// (Play mode's movePiece) and this AI path (simulateMove, used by Challenge
+// mode's human moves too, and by minimax) call through here now. Previously
+// Play mode hard-coded "king never captures" inline while this function
+// didn't check at all — meaning Challenge mode's human moves (and the AI)
+// were quietly playing an armed-king game while Play mode played unarmed.
+// Fixed as part of wiring variants through, since it's the same knob.
+function resolveMoveCaptures(board, r, c, side, movedPiece, variant) {
+  if (movedPiece === "king" && !variant.kingArmed) return [];
+  return resolveCaptures(board, r, c, side);
+}
+
 // Pure move application for search/AI use — deliberately reuses the same
 // resolveCaptures/checkKingCaptured functions the real game uses, rather
 // than re-deriving capture logic, so the AI can never "see" a different
 // game than the one a human actually plays.
-function simulateMove(board, from, to, side) {
+function simulateMove(board, from, to, side, variant = RULE_VARIANTS[DEFAULT_VARIANT_KEY]) {
   const next = board.map((row) => row.slice());
   const piece = next[from.r][from.c];
   next[from.r][from.c] = null;
   next[to.r][to.c] = piece;
 
-  const captured = resolveCaptures(next, to.r, to.c, side);
+  const captured = resolveMoveCaptures(next, to.r, to.c, side, piece, variant);
   captured.forEach(([r, c]) => { next[r][c] = null; });
 
   let kingCaptured = false;
-  const kingEscaped = piece === "king" && isCorner(to.r, to.c);
+  const kingEscaped = piece === "king" && isEscapeSquare(to.r, to.c, variant);
   if (!kingEscaped) {
     let kingPos = null;
     for (let r = 0; r < SIZE; r++) for (let c = 0; c < SIZE; c++) if (next[r][c] === "king") kingPos = { r, c };
     if (kingPos) {
       const remainingDef = next.flat().filter((p) => p === "def").length;
-      kingCaptured = checkKingCaptured(next, kingPos.r, kingPos.c, remainingDef === 0);
+      kingCaptured = checkKingCaptured(next, kingPos.r, kingPos.c, remainingDef === 0, variant);
     }
   }
   return { board: next, captured, kingCaptured, kingEscaped };
@@ -460,10 +553,10 @@ function findKing(board) {
 }
 
 // null = game continues, "att"/"def" = that side has already won on this board.
-function terminalWinner(board) {
+function terminalWinner(board, variant) {
   const kingPos = findKing(board);
   if (!kingPos) return "att"; // king captured
-  if (isCorner(kingPos.r, kingPos.c)) return "def"; // king reached a corner
+  if (isEscapeSquare(kingPos.r, kingPos.c, variant)) return "def"; // king reached safety
   return null;
 }
 
@@ -475,10 +568,21 @@ function kingFreedomScore(board, kingR, kingC) {
 }
 
 // Score from the DEFENDER's perspective — positive is good for defenders.
-function evaluateForDefender(board) {
+// NOTE on variant tuning: this eval — like kingFreedomScore above it — was
+// built and weighted against the "classic" corner-escape assumption
+// (openCornerPaths specifically rewards runs at the 4 literal corners). It
+// still functions for the other variants (moves are always legal, games
+// still terminate correctly), but for edge-escape variants (historical,
+// imperial contest) it will systematically undervalue a king who's run
+// safely to a non-corner edge square, and for weak-king variants it has no
+// special awareness that only ONE opposing pair of sides matters rather
+// than all four. The AI will play those variants noticeably weaker until
+// this gets a dedicated tuning pass — same flagged-not-glossed-over
+// situation as the attacker eval already noted below.
+function evaluateForDefender(board, variant) {
   const kingPos = findKing(board);
   if (!kingPos) return -100000; // king already gone
-  if (isCorner(kingPos.r, kingPos.c)) return 100000; // king already escaped
+  if (isEscapeSquare(kingPos.r, kingPos.c, variant)) return 100000; // king already escaped
 
   let att = 0, def = 0;
   for (let r = 0; r < SIZE; r++) for (let c = 0; c < SIZE; c++) {
@@ -492,8 +596,8 @@ function evaluateForDefender(board) {
   return material + freedom;
 }
 
-function evaluateBoard(board, aiSide) {
-  const score = evaluateForDefender(board);
+function evaluateBoard(board, aiSide, variant) {
+  const score = evaluateForDefender(board, variant);
   return aiSide === "def" ? score : -score;
 }
 
@@ -504,12 +608,12 @@ function evaluateBoard(board, aiSide) {
 // each sliding multiple squares, in a game with no piece-jumping to limit
 // destinations). Drop to 2 first if a real device feels sluggish; that's
 // the whole tuning lever.
-function minimax(board, depth, alpha, beta, sideToMove, aiSide) {
-  const term = terminalWinner(board);
+function minimax(board, depth, alpha, beta, sideToMove, aiSide, variant) {
+  const term = terminalWinner(board, variant);
   if (term) return term === aiSide ? 100000 + depth : -100000 - depth;
-  if (depth === 0) return evaluateBoard(board, aiSide);
+  if (depth === 0) return evaluateBoard(board, aiSide, variant);
 
-  const moves = allLegalMoves(board, sideToMove);
+  const moves = allLegalMoves(board, sideToMove, variant);
   if (moves.length === 0) {
     // No legal moves for the side to move — treated as a loss for them,
     // same convention the real game already uses for a dead position.
@@ -520,8 +624,8 @@ function minimax(board, depth, alpha, beta, sideToMove, aiSide) {
   let best = maximizing ? -Infinity : Infinity;
   const nextSide = sideToMove === "att" ? "def" : "att";
   for (const move of moves) {
-    const { board: next } = simulateMove(board, move.from, move.to, sideToMove);
-    const val = minimax(next, depth - 1, alpha, beta, nextSide, aiSide);
+    const { board: next } = simulateMove(board, move.from, move.to, sideToMove, variant);
+    const val = minimax(next, depth - 1, alpha, beta, nextSide, aiSide, variant);
     if (maximizing) {
       if (val > best) best = val;
       if (val > alpha) alpha = val;
@@ -536,14 +640,14 @@ function minimax(board, depth, alpha, beta, sideToMove, aiSide) {
 
 const AI_DEPTH = 3;
 
-function chooseAiMove(board, aiSide) {
-  const moves = allLegalMoves(board, aiSide);
+function chooseAiMove(board, aiSide, variant = RULE_VARIANTS[DEFAULT_VARIANT_KEY]) {
+  const moves = allLegalMoves(board, aiSide, variant);
   if (moves.length === 0) return null;
   const nextSide = aiSide === "att" ? "def" : "att";
   let bestMove = moves[0], bestVal = -Infinity;
   for (const move of moves) {
-    const { board: next } = simulateMove(board, move.from, move.to, aiSide);
-    const val = minimax(next, AI_DEPTH - 1, -Infinity, Infinity, nextSide, aiSide);
+    const { board: next } = simulateMove(board, move.from, move.to, aiSide, variant);
+    const val = minimax(next, AI_DEPTH - 1, -Infinity, Infinity, nextSide, aiSide, variant);
     if (val > bestVal) { bestVal = val; bestMove = move; }
   }
   return bestMove;
@@ -1178,19 +1282,29 @@ function CaptureDiagram({ t }) {
   );
 }
 
-// King-capture example: surrounded on all 4 orthogonal sides by attackers
-// and/or hostile squares, per checkKingCaptured() above. Same grid as the
-// capture examples above, so it reads as "the same rule, one extra side."
-function KingCaptureDiagram({ t }) {
-  const cells = [
+// King-capture example — the one diagram that actually changes shape
+// between variants, since strong-king and weak-king are genuinely
+// different mechanics (checkKingCaptured / checkKingCapturedWeak above),
+// not just a different label on the same rule.
+function KingCaptureDiagram({ t, variant }) {
+  const strongCells = [
     [{}, { piece: "att", ring: true }, {}],
     [{ piece: "att", ring: true }, { piece: "king" }, { piece: "att", ring: true }],
     [{}, { piece: "att", ring: true }, {}],
   ];
+  const weakCells = [
+    [{}, {}, {}],
+    [{ piece: "att", ring: true }, { piece: "king" }, { piece: "att", ring: true }],
+    [{}, {}, {}],
+  ];
   return (
     <div style={{ display: "flex", flexDirection: "column", alignItems: "center", marginTop: 8 }}>
-      <Grid3x3 t={t} cells={cells} />
-      <DiagramCaption t={t}>Boxed in on all 4 sides — Muscovites win. Throne/corners count the same as an attacker here.</DiagramCaption>
+      <Grid3x3 t={t} cells={variant.kingStrength === "weak" ? weakCells : strongCells} />
+      <DiagramCaption t={t}>
+        {variant.kingStrength === "weak"
+          ? "Captured exactly like an ordinary piece — two hostile squares on one straight line. A corner or the empty throne can stand in for one attacker here too."
+          : "Boxed in on all 4 sides — Muscovites win. Throne/corners count the same as an attacker here."}
+      </DiagramCaption>
     </div>
   );
 }
@@ -1200,7 +1314,7 @@ function KingCaptureDiagram({ t }) {
 // with that code rather than a generic description of "Hnefatafl rules" in
 // the abstract (board size, last-stand exception, etc. are all specific
 // choices this implementation makes).
-function HowToPlayModal({ t, onClose }) {
+function HowToPlayModal({ t, onClose, variant }) {
   const Section = ({ title, children }) => (
     <div style={{ marginBottom: 18 }}>
       <div style={{ fontSize: 12, fontWeight: 800, letterSpacing: 1.5, color: t.accent, textTransform: "uppercase", marginBottom: 6 }}>
@@ -1209,6 +1323,7 @@ function HowToPlayModal({ t, onClose }) {
       <div style={{ fontSize: 14, lineHeight: 1.65, color: t.text }}>{children}</div>
     </div>
   );
+  const escapeWord = variant.escape === "edge" ? "edge square" : "corner";
   return (
     <div
       onClick={onClose}
@@ -1243,9 +1358,16 @@ function HowToPlayModal({ t, onClose }) {
         <div style={{ fontSize: 11, letterSpacing: 3, color: t.muted, fontWeight: 700, marginBottom: 4 }}>
           QUICK REFERENCE
         </div>
-        <h2 style={{ fontSize: 20, fontWeight: 800, margin: "0 0 18px", textTransform: "uppercase", letterSpacing: 0.5 }}>
+        <h2 style={{ fontSize: 20, fontWeight: 800, margin: "0 0 4px", textTransform: "uppercase", letterSpacing: 0.5 }}>
           How to Play
         </h2>
+        <div style={{
+          display: "inline-block", fontSize: 11, fontWeight: 700, color: t.accent,
+          background: t.accentSoft, border: `1px solid ${t.panelBorder}`, borderRadius: 999,
+          padding: "3px 10px", marginBottom: 16,
+        }}>
+          Ruleset: {variant.name} · {variant.subtitle}
+        </div>
 
         <Section title="The Sides">
           <strong>Swedes</strong> (teal) defend the King, who starts on the throne at the centre of the board.{" "}
@@ -1254,6 +1376,9 @@ function HowToPlayModal({ t, onClose }) {
 
         <Section title="Movement">
           Every piece moves like a rook — any number of empty squares, straight up, down, left, or right. No diagonals, and no jumping over other pieces.
+          {variant.movement === "kingSingleStep" && (
+            <> In this ruleset the <strong>King moves only one square at a time</strong> — everyone else still slides freely.</>
+          )}
         </Section>
 
         <Section title="The Throne & Corners">
@@ -1266,12 +1391,17 @@ function HowToPlayModal({ t, onClose }) {
         </Section>
 
         <Section title="The King">
-          The King fights alongside his Swedes and can act as one side of a sandwich against a Muscovite. He's captured when surrounded on all 4 sides by attackers and/or hostile squares. The board edge normally shields him — <em>except</em> when he's the very last defender standing, at which point the edge no longer counts as safe either.
-          <KingCaptureDiagram t={t} />
+          {variant.kingArmed
+            ? "The King fights alongside his Swedes and can act as one side of a sandwich against a Muscovite. "
+            : "The King cannot capture Muscovites himself — but he can still be used as the anchor when a Swede closes a trap next to him. "}
+          {variant.kingStrength === "weak"
+            ? "He's captured exactly like an ordinary piece here — no need to surround all four sides."
+            : <>He's captured when surrounded on all 4 sides by attackers and/or hostile squares. The board edge normally shields him — <em>except</em> when he's the very last defender standing, at which point the edge no longer counts as safe either.</>}
+          <KingCaptureDiagram t={t} variant={variant} />
         </Section>
 
         <Section title="Winning">
-          Swedes win the instant the King reaches any corner. Muscovites win by capturing the King.
+          Swedes win the instant the King reaches any {escapeWord}. Muscovites win by capturing the King.
         </Section>
       </div>
     </div>
@@ -1288,6 +1418,30 @@ function Hnefatafl() {
   function dismissIntro() {
     try { localStorage.setItem(INTRO_SEEN_KEY, "1"); } catch (e) { /* ignore */ }
     setShowIntro(false);
+  }
+
+  // ---------- Rule variant ----------
+  // One global "house rules" setting, shared by Play and Challenge (the
+  // rules of the game aren't really a per-mode thing). Changing it mid-game
+  // resets whichever mode is currently open, via resetPlay/resetChallenge
+  // below — the OTHER mode's saved-but-not-open game is left alone and will
+  // just pick up the new variant next time it's opened. That's a known,
+  // deliberate simplification rather than an oversight: fully quarantining
+  // each mode's save to the variant it was started under would mean storing
+  // and migrating a variant key per save slot, which isn't worth the
+  // complexity for a rules-flavour toggle.
+  const [ruleVariantKey, setRuleVariantKeyState] = useState(() => {
+    try {
+      const saved = localStorage.getItem(RULE_VARIANT_KEY_STORAGE);
+      return saved && RULE_VARIANTS[saved] ? saved : DEFAULT_VARIANT_KEY;
+    } catch (e) { return DEFAULT_VARIANT_KEY; }
+  });
+  const ruleVariant = RULE_VARIANTS[ruleVariantKey];
+  function setRuleVariantKey(nextKey) {
+    setRuleVariantKeyState(nextKey);
+    try { localStorage.setItem(RULE_VARIANT_KEY_STORAGE, nextKey); } catch (e) { /* ignore */ }
+    if (mode === "play") reset();
+    else challengeReset();
   }
 
   // ---------- Freemium quota + real purchase flow ----------
@@ -1491,7 +1645,7 @@ function Hnefatafl() {
 
   const legalDestSet = useMemo(() => {
     if (!selected) return new Set();
-    return new Set(legalDestinations(board, selected.r, selected.c).map(([r, c]) => key(r, c)));
+    return new Set(legalDestinations(board, selected.r, selected.c, ruleVariant).map(([r, c]) => key(r, c)));
   }, [selected, board]);
 
   function triggerGlow(side) {
@@ -1524,12 +1678,11 @@ function Hnefatafl() {
     next[tr][tc] = piece;
 
     const side = piece === "king" ? "def" : piece;
-    // The unarmed-king variant: this is one of the genuinely disputed rules
-    // across historical sources — some traditions let the king fight,
-    // others don't. Going with "unarmed" here: the king can still be used
-    // as the ally/anvil when a regular defender closes a capture against
-    // him, but moving the king himself never captures anything directly.
-    const captured = piece === "king" ? [] : resolveCaptures(next, tr, tc, side);
+    // Whether the king's own move can close a capture is a per-variant
+    // setting now (RULE_VARIANTS[key].kingArmed) — see resolveMoveCaptures.
+    // He can still be used as the ally/anvil when a regular defender closes
+    // a capture against him, in every variant, regardless of that setting.
+    const captured = resolveMoveCaptures(next, tr, tc, side, piece, ruleVariant);
     captured.forEach(([r, c]) => { next[r][c] = null; });
     if (captured.length > 0) {
       setCapturePopSide(side);
@@ -1542,9 +1695,9 @@ function Hnefatafl() {
     setLastMove({ from: { r: fr, c: fc }, to: { r: tr, c: tc } });
     setMoveCount((m) => m + 1);
 
-    if (piece === "king" && isCorner(tr, tc)) {
+    if (piece === "king" && isEscapeSquare(tr, tc, ruleVariant)) {
       setWinner("def");
-      setMessage("The king reaches the corner — defenders win!");
+      setMessage(ruleVariant.escape === "edge" ? "The king reaches the edge — defenders win!" : "The king reaches the corner — defenders win!");
       return;
     }
     if (piece === "att") {
@@ -1556,10 +1709,10 @@ function Hnefatafl() {
       })();
       const remainingDef = next.flat().filter((p) => p === "def").length;
       const isLastStand = remainingDef === 0; // king is the only defender left on the board
-      if (newKingPos && checkKingCaptured(next, newKingPos.r, newKingPos.c, isLastStand)) {
+      if (newKingPos && checkKingCaptured(next, newKingPos.r, newKingPos.c, isLastStand, ruleVariant)) {
         setWinner("att");
         setMessage(
-          isLastStand
+          isLastStand && ruleVariant.kingStrength === "strong"
             ? "The king's last stand — surrounded alone, even the edge can't save him. Muscovites win!"
             : "The king is surrounded — attackers win!"
         );
@@ -1648,13 +1801,13 @@ function Hnefatafl() {
 
   const challengeLegalDestSet = useMemo(() => {
     if (!challengeSelected) return new Set();
-    return new Set(legalDestinations(challengeBoard, challengeSelected.r, challengeSelected.c).map(([r, c]) => key(r, c)));
+    return new Set(legalDestinations(challengeBoard, challengeSelected.r, challengeSelected.c, ruleVariant).map(([r, c]) => key(r, c)));
   }, [challengeSelected, challengeBoard]);
 
   // Shared by both the human's click and the AI's chosen move, so the two
   // paths can never diverge on capture/win handling.
   function commitChallengeMove(from, to, side) {
-    const { board: next, captured, kingCaptured, kingEscaped } = simulateMove(challengeBoard, from, to, side);
+    const { board: next, captured, kingCaptured, kingEscaped } = simulateMove(challengeBoard, from, to, side, ruleVariant);
     setChallengeBoard(next);
     setChallengeSelected(null);
     setChallengeLastMove({ from, to });
@@ -1662,7 +1815,7 @@ function Hnefatafl() {
 
     if (kingEscaped) {
       setChallengeWinner("def");
-      setChallengeMessage("The king escapes to a corner — defenders win!");
+      setChallengeMessage(ruleVariant.escape === "edge" ? "The king escapes to the edge — defenders win!" : "The king escapes to a corner — defenders win!");
       return;
     }
     if (kingCaptured) {
@@ -1703,7 +1856,7 @@ function Hnefatafl() {
     if (challengeTurn === humanSide) return;
     setAiThinking(true);
     const timer = setTimeout(() => {
-      const move = chooseAiMove(challengeBoard, challengeTurn);
+      const move = chooseAiMove(challengeBoard, challengeTurn, ruleVariant);
       if (move) commitChallengeMove(move.from, move.to, challengeTurn);
       setAiThinking(false);
     }, 400); // small delay so "AI is thinking..." is actually visible, not just a flash
@@ -1770,7 +1923,7 @@ function Hnefatafl() {
         />
       )}
 
-      {showHowTo && <HowToPlayModal t={t} onClose={() => setShowHowTo(false)} />}
+      {showHowTo && <HowToPlayModal t={t} variant={ruleVariant} onClose={() => setShowHowTo(false)} />}
 
       <style>{`
         @keyframes msgPop {
@@ -1881,6 +2034,30 @@ function Hnefatafl() {
             {checkoutBusy ? "Redirecting…" : "💳 Purchase Pro — $2"}
           </button>
         )}
+      </div>
+
+      {/* Rule variant picker — one global setting shared by Play and
+          Challenge. Native <select> rather than a pill row: 5 options in
+          pills either wraps to two lines or forces horizontal scroll on a
+          narrow phone, and this isn't a frequently-tapped control the way
+          mode/theme are. Switching resets the currently-open mode's game
+          (see setRuleVariantKey above) since mid-game rules changes would
+          be confusing. */}
+      <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 14 }}>
+        <span style={{ fontSize: 11, color: t.muted, fontWeight: 700, letterSpacing: 0.5 }}>Rules:</span>
+        <select
+          value={ruleVariantKey}
+          onChange={(e) => setRuleVariantKey(e.target.value)}
+          style={{
+            flex: "0 1 auto", maxWidth: 260, padding: "6px 10px", borderRadius: 999,
+            border: `1px solid ${t.panelBorder}`, background: t.panel, color: t.text,
+            fontSize: 12, fontWeight: 700, cursor: "pointer",
+          }}
+        >
+          {Object.values(RULE_VARIANTS).map((v) => (
+            <option key={v.key} value={v.key}>{v.name} — {v.subtitle}</option>
+          ))}
+        </select>
       </div>
 
       {/* Pro tone picker — same tones, colours, and lock/upsell behaviour
