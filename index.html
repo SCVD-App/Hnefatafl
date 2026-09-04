@@ -628,6 +628,20 @@ const WORKER_URL = "https://hnefatafl.emblen-scott.workers.dev";
 const PRO_STORAGE_KEY = "hnefatafl_pro_v1";
 const DEVICE_ID_KEY = "hnefatafl_device_id_v1";
 
+// Accepts either a bare pasted code or a whole pasted restore link (people
+// often copy the full URL rather than isolating the token) — and strips
+// the "id-" prefix either way, since that prefix only exists to survive
+// email transport and was never part of the real token.
+function extractRestoreToken(raw) {
+  const trimmed = raw.trim();
+  try {
+    const asUrl = new URL(trimmed);
+    const fromUrl = asUrl.searchParams.get("restore");
+    if (fromUrl) return fromUrl.replace(/^id-/, "");
+  } catch (e) { /* not a URL — treat the whole paste as the token/code itself */ }
+  return trimmed.replace(/^id-/, "");
+}
+
 function getOrCreateDeviceId() {
   try {
     let id = localStorage.getItem(DEVICE_ID_KEY);
@@ -660,11 +674,11 @@ function FreemiumGate({ t, modeLabel, onUnlock, unlocking, unlockNotice }) {
       </div>
       <div style={{ fontSize: 15, color: t.text, lineHeight: 1.7, marginBottom: 20 }}>
         You've played your {FREE_GAMES_PER_MODE_PER_DAY} free {modeLabel} games today. Come back tomorrow for
-        {" "}{FREE_GAMES_PER_MODE_PER_DAY} more — or unlock unlimited play for a one-time <strong>$2</strong>.
+        {" "}{FREE_GAMES_PER_MODE_PER_DAY} more — or unlock unlimited play for a one-time <strong>$4</strong>.
         No subscription, no auto-renewal.
       </div>
       <button onClick={onUnlock} disabled={unlocking} style={{ ...btnStyle(t, unlocking, true), padding: "12px 26px", fontSize: 15 }}>
-        {unlocking ? "Redirecting to checkout…" : "🔓 Unlock Unlimited — $2"}
+        {unlocking ? "Redirecting to checkout…" : "🔓 Unlock Unlimited — $4"}
       </button>
       {unlockNotice && <div style={{ fontSize: 12, color: t.muted, marginTop: 10, maxWidth: 280 }}>{unlockNotice}</div>}
       <div style={{ fontSize: 11, color: t.muted, marginTop: 16 }}>
@@ -1160,9 +1174,10 @@ function Hnefatafl() {
     }
   }
 
-  // On load: pick up ?token=...&paid=1 from a Stripe redirect, or re-check
-  // a previously stored token that hasn't confirmed yet (e.g. tab closed
-  // mid-flow). Skips re-verifying once isPro is already true locally.
+  // On load: pick up ?token=...&paid=1 from a Stripe redirect, ?restore=...
+  // from an emailed magic link, or re-check a previously stored token that
+  // hasn't confirmed yet (e.g. tab closed mid-flow). Skips re-verifying
+  // once isPro is already true locally.
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const redirectToken = params.get("token");
@@ -1170,6 +1185,16 @@ function Hnefatafl() {
     if (redirectToken && paid === "1") {
       window.history.replaceState({}, "", window.location.pathname);
       activateToken(redirectToken);
+      return;
+    }
+    const restoreToken = params.get("restore");
+    if (restoreToken) {
+      window.history.replaceState({}, "", window.location.pathname);
+      // Strip the "id-" prefix the Worker adds specifically to keep the
+      // emailed link safe from quoted-printable mangling (a raw "=" next
+      // to hex-looking characters is a real email-transport hazard — see
+      // the comment on restoreLink in worker.js for the full story).
+      activateToken(restoreToken.replace(/^id-/, ""));
       return;
     }
     const stored = loadProRecord();
@@ -1663,7 +1688,7 @@ function Hnefatafl() {
         <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 6, marginBottom: 14 }}>
           <div style={{ display: "flex", gap: 8 }}>
             <button onClick={startCheckout} disabled={checkoutBusy} style={btnStyle(t, checkoutBusy, true)}>
-              {checkoutBusy ? "Redirecting…" : "💳 Unlock Pro — $2"}
+              {checkoutBusy ? "Redirecting…" : "💳 Unlock Pro — $4"}
             </button>
             <button
               onClick={() => { setRestoreOpen(true); setRestoreSent(false); }}
@@ -1690,7 +1715,7 @@ function Hnefatafl() {
                 style={{ fontSize: 11, padding: "7px 10px", borderRadius: 8, border: `1px solid ${t.panelBorder}`, background: t.panel, color: t.text, width: 160 }}
               />
               <button
-                onClick={() => activateToken(manualToken.trim())}
+                onClick={() => activateToken(extractRestoreToken(manualToken))}
                 disabled={!manualToken.trim()}
                 style={{ ...btnStyle(t, !manualToken.trim()), fontSize: 11, padding: "7px 12px" }}
               >
@@ -1713,8 +1738,9 @@ function Hnefatafl() {
             <div style={{ fontSize: 14, fontWeight: 700, marginBottom: 6 }}>Restore Purchase</div>
             {restoreSent ? (
               <div style={{ fontSize: 12, color: t.muted, lineHeight: 1.6 }}>
-                If that email has a Hnefatafl purchase on file, a code is on its way — check your inbox and
-                paste it in via "have a code already?" below.
+                If that email has a Hnefatafl purchase on file, an unlock link is on its way — just tap it from
+                your inbox and you're back in. A backup code's in there too if the link ever doesn't open right;
+                paste that via "have a code already?" below.
               </div>
             ) : (
               <>
