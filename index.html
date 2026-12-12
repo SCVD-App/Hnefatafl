@@ -594,9 +594,8 @@ function clearChallengeSave() {
 // the component, not just "is winner truthy" (which would also fire on
 // resuming an already-finished saved game). Boundary is device-local
 // midnight, not a rolling 24h window, matching how most daily-limit games
-// behave. isPro below is a DEV-ONLY bypass — same pattern as Jumpin' Pin's
-// early sessions (dev-only checkbox before real Stripe checkout existed).
-// Remove/replace with a real purchase check before any public release.
+// behave. isPro comes from a real
+// purchase record (see loadProRecord).
 const FREEMIUM_KEY = "hnefatafl_freemium_v1";
 const FREE_GAMES_PER_MODE_PER_DAY = 3;
 function todayLocalKey() {
@@ -1204,14 +1203,6 @@ function Hnefatafl() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  function devResetQuota() {
-    const fresh = { date: todayLocalKey(), playCount: 0, challengeCount: 0 };
-    writeFreemiumState(fresh);
-    setFreemium(fresh);
-    setPlayGateActive(false);
-    setChallengeGateActive(false);
-  }
-
   // ---------- Share / brag card ----------
   const [shareStatus, setShareStatus] = useState("");
   async function handleShareVictory(side, statLine, badgeLine) {
@@ -1669,9 +1660,6 @@ function Hnefatafl() {
         <span style={{ width: 1, height: 20, background: t.panelBorder }} />
         <button onClick={() => setShowIntro(true)} style={pillStyle(t, false)} title="Watch the intro again">
           🎬
-        </button>
-        <button onClick={devResetQuota} style={pillStyle(t, false)} title="DEV ONLY — reset today's freemium quota">
-          🔧 {freemium.playCount}/{FREE_GAMES_PER_MODE_PER_DAY} · {freemium.challengeCount}/{FREE_GAMES_PER_MODE_PER_DAY}{isPro ? " · PRO" : ""}
         </button>
       </div>
 
